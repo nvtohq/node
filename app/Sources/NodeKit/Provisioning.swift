@@ -372,13 +372,17 @@ public enum Provisioning {
     /// so they are turned off for the renter's account only (launchctl
     /// disable, kept by launchd across restarts); the apps' services and
     /// the apps themselves are untouched, and a renter who opens one gets
-    /// it as before (tried on macOS 27.2).
+    /// it as before (tried on macOS 27.2). They are turned off in the
+    /// account's user domain: its gui domain, where the agents run, exists
+    /// only once the account is logged in, and refuses until then
+    /// ("Domain does not support specified action", which 0.1.24 met),
+    /// while the gui domain reads the user domain's choice when it starts.
     static let quietedAgents = ["com.p5sys.jump.connect.agent", "com.netease.uuremote.agent"]
 
     /// What turns quietedAgents off for an account. Best effort.
     static func quietAgents(_ user: String) -> String {
         let uid = "$(/usr/bin/id -u \(user))"
-        return quietedAgents.map { "sudo -n /bin/launchctl disable gui/\(uid)/\($0) >/dev/null 2>&1 || true" }
+        return quietedAgents.map { "sudo -n /bin/launchctl disable user/\(uid)/\($0) >/dev/null 2>&1 || true" }
             .joined(separator: "\n")
     }
 

@@ -135,6 +135,9 @@ func main() async {
             if desktop != nil {
                 // The password stays in its file; it is not printed.
                 print("remote desktop: vnc://127.0.0.1:\(MachineController.vncPort), served by the host (its own server on 127.0.0.1:\(MachineController.hostDesktopPort)); password in \(store.current.desktopPassword.path)")
+                if network != nil, let port = MachineController.guestDesktopPort {
+                    print("the machine itself reaches it at 192.168.127.1:\(port) (the browser's remote desktop, through SSH)")
+                }
             }
             if let at = CommandLine.arguments.firstIndex(of: "--authorize"), CommandLine.arguments.count > at + 1, let account = Provisioning.account(store: store) {
                 // nvto-vm run --authorize FILE: let the public keys in FILE log in, as a renter's would.

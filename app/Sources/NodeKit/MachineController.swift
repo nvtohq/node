@@ -67,11 +67,28 @@ public final class MachineController: LeaseMachine {
     public nonisolated static let hostDesktopPort: UInt16 = 25901
 
     /// The port on the machine's gateway (192.168.127.1) where the guest
-    /// itself reaches the host's remote desktop, for a browser desktop
-    /// carried inside the renter's SSH; nil keeps it closed. Set with
-    /// NVTO_GUEST_DESKTOP_PORT while this is a prototype.
+    /// itself reaches the host's remote desktop: the console's remote
+    /// desktop in a browser opens it from the renter's SSH session (a
+    /// direct-tcpip channel, as `ssh -L` makes), so the screen travels
+    /// encrypted between the browser and the machine. The listener lives in
+    /// the machine's own network (vmnet), not on the host: nothing on this
+    /// Mac, its network or the overlay can connect to it. Only served with
+    /// the host's remote desktop (HostDesktop); nil keeps it closed.
+    public nonisolated static let defaultGuestDesktopPort: UInt16 = 5901
+
+    /// guestDesktopPort as set for this process: NVTO_GUEST_DESKTOP_PORT
+    /// moves it, and 0 closes it.
     public nonisolated static var guestDesktopPort: UInt16? {
-        ProcessInfo.processInfo.environment["NVTO_GUEST_DESKTOP_PORT"].flatMap(UInt16.init).flatMap { $0 == 0 ? nil : $0 }
+        guestDesktopPort(environment: ProcessInfo.processInfo.environment)
+    }
+
+    nonisolated static func guestDesktopPort(environment: [String: String]) -> UInt16? {
+        guard let value = environment["NVTO_GUEST_DESKTOP_PORT"]?.trimmingCharacters(in: .whitespaces), !value.isEmpty else {
+            return defaultGuestDesktopPort
+        }
+        // A value that is not a port leaves the default, as an unset one.
+        guard let port = UInt16(value) else { return defaultGuestDesktopPort }
+        return port == 0 ? nil : port
     }
 
     /// The host's remote desktop for the machine in bundle, or nil when

@@ -313,6 +313,14 @@ final class MachineControllerTests: XCTestCase {
         XCTAssertFalse(guest.networkConnected)
         XCTAssertTrue(guest.stopped)
     }
+
+    func testGuestDesktopPortIsOnByDefault() {
+        XCTAssertEqual(MachineController.guestDesktopPort(environment: [:]), 5901)
+        XCTAssertEqual(MachineController.guestDesktopPort(environment: ["NVTO_GUEST_DESKTOP_PORT": ""]), 5901)
+        XCTAssertEqual(MachineController.guestDesktopPort(environment: ["NVTO_GUEST_DESKTOP_PORT": "6001"]), 6001)
+        XCTAssertNil(MachineController.guestDesktopPort(environment: ["NVTO_GUEST_DESKTOP_PORT": "0"]))
+        XCTAssertEqual(MachineController.guestDesktopPort(environment: ["NVTO_GUEST_DESKTOP_PORT": "nonsense"]), 5901)
+    }
 }
 
 @MainActor

@@ -406,6 +406,12 @@ public enum Provisioning {
         let builds = ["LastSeenBuddyBuildVersion", "LastPreLoginTasksPerformedBuild"]
         let write = "sudo -n -H -u \(user) /usr/bin/defaults write com.apple.SetupAssistant"
         var lines = ["v=$(/usr/bin/sw_vers -productVersion); b=$(/usr/bin/sw_vers -buildVersion)"]
+        // macOS 27 runs its new-account setup (an Apple Account sign-in
+        // over the desktop) for any new account, whatever the keys below
+        // say, unless the account's home holds a .skipbuddy file: its log
+        // reads "SkipBuddy cookie state" before deciding.
+        lines.append("sudo -n /usr/sbin/createhomedir -c -u \(user) >/dev/null 2>&1 || true")
+        lines.append("sudo -n /usr/bin/install -o \(user) -g staff -m 644 /dev/null /Users/\(user)/.skipbuddy")
         lines += seen.map { "\(write) \($0) -bool true >/dev/null 2>&1 || true" }
         lines += versions.map { "\(write) \($0) -string \"$v\" >/dev/null 2>&1 || true" }
         lines += builds.map { "\(write) \($0) -string \"$b\" >/dev/null 2>&1 || true" }

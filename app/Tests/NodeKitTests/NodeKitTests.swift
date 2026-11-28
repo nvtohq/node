@@ -131,7 +131,8 @@ final class ProvisioningTests: XCTestCase {
         for step in ["IFS= read -r p", "IFS= read -r kc", "sysadminctl -addUser renter", "base64 -D",
                      "autoLoginUser renter", "-m 600 /dev/null /Users/renter/.nvto/account-password",
                      "-m 600 /dev/null /etc/kcpassword", "DidSeeCloudSetup -bool true", "LastSeenBuddyBuildVersion -string \"$b\"",
-                     "echo made", "find /Users/Shared/NVTO -maxdepth 1 -name '*.pkg'"] {
+                     "echo made", "find /Users/Shared/NVTO -maxdepth 1 -name '*.pkg'",
+                     "-m 644 /dev/null /Users/renter/.skipbuddy"] {
             XCTAssertTrue(s.contains(step), step)
         }
         // Both lines are read before the early exit, so ssh's input is always taken.

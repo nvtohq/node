@@ -427,10 +427,16 @@ public final class VMRunner: NSObject, VZVirtualMachineDelegate {
     /// (HostDesktop); otherwise renters reach the guest's own Screen Sharing.
     public let desktop: HostDesktop.Config?
     private var hostDesktop: HostDesktop?
-    /// Whether the host desktop should be up: the machine runs and its
-    /// network is not held.
-    private var desktopWanted = false
-    /// Set while the machine's network is held: no desktop until released.
+    /// Set once a host desktop has been attached to this machine. It is
+    /// never attached again: Virtualization's VNC server stops the whole
+    /// app on an assertion (in -[_VZVirtualMachineAccessor
+    /// addAccessorObserver:]) when a second server is given a machine a
+    /// stopped one was given, as happened when a lease's network was held
+    /// and let go. While the network is held the network helper cuts and
+    /// refuses viewers instead (vmnet, desktopGate).
+    private var desktopAttached = false
+    /// Set while the machine's network is held. The desktop stays up; the
+    /// helper keeps viewers out.
     var desktopHeld = false
     private var desktopTask: Task<Void, Never>?
     private var startTask: Task<Void, Error>?
@@ -458,14 +464,13 @@ public final class VMRunner: NSObject, VZVirtualMachineDelegate {
     /// it is not up. A failure is logged and leaves the machine without a
     /// remote desktop; SSH is unaffected.
     func openDesktop() {
-        guard let desktop, stopTask == nil, !desktopHeld else { return }
-        desktopWanted = true
-        guard hostDesktop == nil, desktopTask == nil else { return }
+        guard let desktop, stopTask == nil, !desktopAttached, desktopTask == nil else { return }
+        desktopAttached = true
         desktopTask = Task {
             defer { desktopTask = nil }
             do {
                 let served = try await HostDesktop.start(desktop, machine: machine)
-                if desktopWanted, !desktopHeld, stopTask == nil {
+                if stopTask == nil {
                     hostDesktop = served
                     NSLog("NVTO machine: remote desktop served by the host on 127.0.0.1:%d", served.port)
                 } else {
@@ -477,10 +482,9 @@ public final class VMRunner: NSObject, VZVirtualMachineDelegate {
         }
     }
 
-    /// Stops the host's remote desktop, cutting off whoever is connected:
-    /// when the lease is not confirmed, as the held network cuts SSH.
+    /// Stops the host's remote desktop, cutting off whoever is connected,
+    /// when the machine stops. Only then: see desktopAttached.
     func closeDesktop() {
-        desktopWanted = false
         hostDesktop?.stop()
         hostDesktop = nil
     }

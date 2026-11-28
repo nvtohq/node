@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -30,9 +31,52 @@ import (
 // converted to the unsigned number it is sent as.
 var encodingDesktopSize int32 = -223
 
+// desktopGate keeps viewers off the host's remote desktop while the
+// machine's network is held (the app's SIGUSR1), as the held network keeps
+// SSH off. The app no longer stops the desktop itself for a hold: giving
+// the machine to a new VNC server after stopping one ends the whole app.
+type desktopGate struct {
+	mu    sync.Mutex
+	held  bool
+	conns map[net.Conn]struct{}
+}
+
+// hold holds or lets go; holding cuts off every viewer connected.
+func (g *desktopGate) hold(held bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.held = held
+	if held {
+		for c := range g.conns {
+			c.Close()
+		}
+	}
+}
+
+// admit records a viewer's connection, or refuses it while held.
+func (g *desktopGate) admit(c net.Conn) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held {
+		return false
+	}
+	if g.conns == nil {
+		g.conns = map[net.Conn]struct{}{}
+	}
+	g.conns[c] = struct{}{}
+	return true
+}
+
+func (g *desktopGate) done(c net.Conn) {
+	g.mu.Lock()
+	delete(g.conns, c)
+	g.mu.Unlock()
+}
+
 // serveHostDesktop joins each connection accepted on ln with a new one to
 // target, the host's remote desktop, through filterViewer, until ctx ends.
-func serveHostDesktop(ctx context.Context, ln net.Listener, target string) {
+// gate, if not nil, keeps viewers out while the network is held.
+func serveHostDesktop(ctx context.Context, ln net.Listener, target string, gate *desktopGate) {
 	go func() { <-ctx.Done(); ln.Close() }()
 	for {
 		c, err := ln.Accept()
@@ -44,6 +88,12 @@ func serveHostDesktop(ctx context.Context, ln net.Listener, target string) {
 		}
 		go func() {
 			defer c.Close()
+			if gate != nil {
+				if !gate.admit(c) {
+					return
+				}
+				defer gate.done(c)
+			}
 			h, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", target)
 			if err != nil {
 				log.Printf("remote desktop: %v", err)

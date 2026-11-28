@@ -111,7 +111,7 @@ func TestServeHostDesktop(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveHostDesktop(ctx, gateway, host.Addr().String())
+	go serveHostDesktop(ctx, gateway, host.Addr().String(), nil)
 	c, err := net.Dial("tcp", gateway.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -137,4 +137,64 @@ func TestServeHostDesktop(t *testing.T) {
 	if _, err := net.DialTimeout("tcp", gateway.Addr().String(), time.Second); err == nil {
 		t.Error("the listener outlived its context")
 	}
+}
+
+// A held network cuts the viewers off the host's desktop and keeps new ones
+// out, without the desktop itself being stopped; letting go lets them in.
+func TestDesktopGateHold(t *testing.T) {
+	host, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	go func() {
+		for {
+			c, err := host.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); c.Write([]byte("RFB 003.008\n")); io.Copy(io.Discard, c) }()
+		}
+	}()
+	front, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gate := &desktopGate{}
+	go serveHostDesktop(ctx, front, host.Addr().String(), gate)
+
+	greet := func() (net.Conn, error) {
+		c, err := net.Dial("tcp", front.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		b := make([]byte, 12)
+		if _, err := io.ReadFull(c, b); err != nil {
+			c.Close()
+			return nil, err
+		}
+		return c, nil
+	}
+	c, err := greet()
+	if err != nil {
+		t.Fatalf("before the hold: %v", err)
+	}
+	gate.hold(true)
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Error("a viewer stayed connected through the hold")
+	}
+	c.Close()
+	if c, err := greet(); err == nil {
+		c.Close()
+		t.Error("a new viewer got in while held")
+	}
+	gate.hold(false)
+	c, err = greet()
+	if err != nil {
+		t.Fatalf("after letting go: %v", err)
+	}
+	c.Close()
 }

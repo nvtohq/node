@@ -28,9 +28,11 @@ extension VMRuntime {
 
 extension VMRunner: VMRuntime {
     // The host's remote desktop does not pass through the machine's
-    // network, so it is closed and opened with it.
+    // network, but its viewers come in through the network helper, which
+    // cuts and refuses them while the network is held. The desktop itself
+    // stays up until the machine stops (see VMRunner.desktopAttached).
     func disconnect() { network?.stop(); closeDesktop() }
-    func holdNetwork() { network?.hold(); desktopHeld = true; closeDesktop() }
+    func holdNetwork() { network?.hold(); desktopHeld = true }
     func releaseNetwork() { network?.release(); desktopHeld = false; openDesktop() }
     func observeNetworkAbuse(_ handler: @escaping @Sendable (GuestNetwork.Abuse) -> Void) { network?.onAbuse = handler }
     var desktopPassword: String? { desktop?.password }

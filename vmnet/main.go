@@ -91,12 +91,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	desktop := &desktopGate{}
 	if *hostDesktop != "" {
 		ln, err := net.Listen("tcp", *vncListen)
 		if err != nil {
 			log.Fatalf("-vnc-listen: %v", err)
 		}
-		go serveHostDesktop(ctx, ln, *hostDesktop)
+		go serveHostDesktop(ctx, ln, *hostDesktop, desktop)
 	}
 	if *hostDesktop != "" && *guestDesktopPort > 0 {
 		// The machine itself may reach the host's remote desktop, at one
@@ -110,7 +111,7 @@ func main() {
 			log.Fatalf("-guest-desktop-port: %v", err)
 		}
 		desktopGatewayPort = uint16(*guestDesktopPort)
-		go serveHostDesktop(ctx, ln, *hostDesktop)
+		go serveHostDesktop(ctx, ln, *hostDesktop, desktop)
 	}
 	// Standard output carries JSON lines for the app: this one, and one
 	// {"event":"abuse",...} if the network is cut for abuse.
@@ -150,6 +151,7 @@ func main() {
 	go func() {
 		for s := range holds {
 			filtered.leaseHold(s == syscall.SIGUSR1)
+			desktop.hold(s == syscall.SIGUSR1)
 		}
 	}()
 	if *limitsFile != "" {

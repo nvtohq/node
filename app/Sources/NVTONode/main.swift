@@ -153,6 +153,7 @@ final class NodeModel: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        Watchdog.arm()
         updates.start(model: self)
         advance()
     }
@@ -934,6 +935,70 @@ struct NodeApp: App {
         }
         .windowResizability(.contentSize)
     }
+}
+
+/// Brings the app back after a crash. While the app runs, a launch agent
+/// of the owner's checks once a minute that it is running and opens it
+/// again if not: a crash otherwise left the node offline, and the renter's
+/// machine off, until the owner noticed (it happened twice, in
+/// Virtualization's VNC server). The app takes the agent away whenever it
+/// quits by itself (from the menu, for an update, at logout), so an owner
+/// who quits it is not overruled; only an end the app does not see (a
+/// crash, a force quit) leaves the agent to start it again.
+enum Watchdog {
+    static let label = "com.nvto.node.watchdog"
+
+    static var plist: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+
+    static var domain: String { "gui/\(getuid())" }
+
+    /// The agent: the app's path goes in as $0, never into the script.
+    static func agent(appPath: String) -> [String: Any] {
+        [
+            "Label": label,
+            "ProgramArguments": ["/bin/sh", "-c", "/usr/bin/pgrep -xq NVTONode || exec /usr/bin/open -g \"$0\"", appPath],
+            "StartInterval": 60,
+            "LimitLoadToSessionType": "Aqua",
+            "ProcessType": "Background",
+        ]
+    }
+
+    static func arm() {
+        let path = Bundle.main.bundlePath
+        // Only the installed app: not a copy run from a disk image or a build.
+        guard path.hasPrefix("/Applications/") else { return }
+        do {
+            try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: agent(appPath: path), format: .xml, options: 0)
+            try data.write(to: plist, options: .atomic)
+        } catch {
+            NSLog("NVTO: no watchdog: %@", "\(error)")
+            return
+        }
+        launchctl(["bootout", "\(domain)/\(label)"])
+        launchctl(["bootstrap", domain, plist.path])
+    }
+
+    static func disarm() {
+        launchctl(["bootout", "\(domain)/\(label)"])
+        try? FileManager.default.removeItem(at: plist)
+    }
+
+    private static func launchctl(_ arguments: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = arguments
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
+}
+
+let watchdogDisarm = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+    Watchdog.disarm()
 }
 
 // Stopping the app by signal (a logout, a script) must stop what it

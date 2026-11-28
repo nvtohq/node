@@ -123,6 +123,14 @@ final class ProvisioningTests: XCTestCase {
         XCTAssertNotEqual(p, Provisioning.newAccountPassword())
     }
 
+    /// The solid wallpaper is a property list that chooses a colour.
+    func testSolidWallpaper() throws {
+        let data = try XCTUnwrap(Data(base64Encoded: Provisioning.solidWallpaper))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertNotNil(plist["AllSpacesAndDisplays"])
+        XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("com.apple.wallpaper.choice.color"))
+    }
+
     /// The renter's account logs itself in, has its password where Connect
     /// reads it, and skips Setup Assistant; the password reaches the script
     /// on standard input only.
@@ -134,7 +142,8 @@ final class ProvisioningTests: XCTestCase {
                      "echo made", "find /Users/Shared/NVTO -maxdepth 1 -name '*.pkg'",
                      "-m 644 /dev/null /Users/renter/.skipbuddy",
                      "launchctl disable user/$(/usr/bin/id -u renter)/com.p5sys.jump.connect.agent",
-                     "launchctl disable user/$(/usr/bin/id -u renter)/com.netease.uuremote.agent"] {
+                     "launchctl disable user/$(/usr/bin/id -u renter)/com.netease.uuremote.agent",
+                     "com.apple.wallpaper/Store/Index.plist"] {
             XCTAssertTrue(s.contains(step), step)
         }
         // Both lines are read before the early exit, so ssh's input is always taken.

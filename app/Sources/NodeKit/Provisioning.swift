@@ -487,8 +487,21 @@ public enum Provisioning {
         // No screen saver: -currentHost goes before the verb (after it, as
         // first written, the setting silently went nowhere).
         lines.append("sudo -n -H -u \(user) /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0 >/dev/null 2>&1 || true")
+        // A solid black desktop: the remote desktop sends the whole screen
+        // when a viewer connects and whenever a window moves off part of
+        // the desktop, and macOS's default photograph makes that about 3.4
+        // MB at 1920x1200 against 0.18 MB for a solid colour (measured on
+        // the host's VNC server, whose best encoding is ZRLE; it offers no
+        // JPEG). The renter can choose another in System Settings.
+        let store = "/Users/\(user)/Library/Application Support/com.apple.wallpaper/Store"
+        lines.append("sudo -n -H -u \(user) /bin/mkdir -p \"\(store)\" >/dev/null 2>&1 && echo \(solidWallpaper) | /usr/bin/base64 -D | sudo -n -H -u \(user) /usr/bin/tee \"\(store)/Index.plist\" >/dev/null 2>&1 || true")
         return lines.joined(separator: "\n  ")
     }
+
+    /// The wallpaper store of an account set to the solid black colour, as
+    /// System Settings writes it on macOS 27.2 (base64 of Index.plist; it
+    /// names no machine or account). Read when the account first logs in.
+    static let solidWallpaper = "YnBsaXN0MDDUAQIDBAUcIiNfEBRBbGxTcGFjZXNBbmREaXNwbGF5c11TeXN0ZW1EZWZhdWx0VlNwYWNlc1hEaXNwbGF5c9IGBwgJVFR5cGVWTGlua2VkVmxpbmtlZNMKCwwNDQ5XTGFzdFNldFdMYXN0VXNlV0NvbnRlbnQzQchdxIDT20TTDxAREhobV0Nob2ljZXNXU2h1ZmZsZV8QE0VuY29kZWRPcHRpb25WYWx1ZXOhE9MUFRYXGBlYUHJvdmlkZXJVRmlsZXNdQ29uZmlndXJhdGlvbl8QIGNvbS5hcHBsZS53YWxscGFwZXIuY2hvaWNlLmNvbG9yoE8QTmJwbGlzdDAw0gECAgNUdHlwZVtzeXN0ZW1Db2xvctEEBVVibGFja9AIDRIeIScAAAAAAAABAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAKFUkbnVsbE8QNmJwbGlzdDAw0QECVnZhbHVlc9AICxIAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAE9IGBwgd0woLDA0NHtMPEBEfGhuhINMUFRYXIRmg0NAACAARACgANgA9AEYASwBQAFcAXgBlAG0AdQB9AIYAjQCVAJ0AswC1ALwAxQDLANkA/AD9AU4BVAGNAZIBmQGgAaIBqQGqAasAAAAAAAACAQAAAAAAAAAkAAAAAAAAAAAAAAAAAAABrA=="
 
     /// A single line that looks like an OpenSSH public key, so that nothing
     /// else can be smuggled into authorized_keys.

@@ -132,7 +132,9 @@ final class ProvisioningTests: XCTestCase {
                      "autoLoginUser renter", "-m 600 /dev/null /Users/renter/.nvto/account-password",
                      "-m 600 /dev/null /etc/kcpassword", "DidSeeCloudSetup -bool true", "LastSeenBuddyBuildVersion -string \"$b\"",
                      "echo made", "find /Users/Shared/NVTO -maxdepth 1 -name '*.pkg'",
-                     "-m 644 /dev/null /Users/renter/.skipbuddy"] {
+                     "-m 644 /dev/null /Users/renter/.skipbuddy",
+                     "launchctl disable gui/$(/usr/bin/id -u renter)/com.p5sys.jump.connect.agent",
+                     "launchctl disable gui/$(/usr/bin/id -u renter)/com.netease.uuremote.agent"] {
             XCTAssertTrue(s.contains(step), step)
         }
         // Both lines are read before the early exit, so ssh's input is always taken.

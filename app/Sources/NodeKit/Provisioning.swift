@@ -335,6 +335,7 @@ public enum Provisioning {
         for pkg in $(/usr/bin/find \(installersDirectory) -maxdepth 1 -name '*.pkg' 2>/dev/null); do
           if [ -f "$pkg" ]; then sudo -n /usr/sbin/installer -pkg "$pkg" -target / >/dev/null 2>&1 || true; fi
         done
+        \(quietAgents(user))
         echo made
         """
     }
@@ -362,6 +363,23 @@ public enum Provisioning {
             }
         } while Date() < deadline
         NSLog("NVTO: the renter's account did not log itself in; the renter will meet the login window")
+    }
+
+    /// Launch agents of the remote desktops kept in the base that start in
+    /// every login session by themselves: Jump Desktop Connect's opens its
+    /// setup window over the renter's desktop at each login, and UU
+    /// Remote's runs for good. The node's own remote desktop needs neither,
+    /// so they are turned off for the renter's account only (launchctl
+    /// disable, kept by launchd across restarts); the apps' services and
+    /// the apps themselves are untouched, and a renter who opens one gets
+    /// it as before (tried on macOS 27.2).
+    static let quietedAgents = ["com.p5sys.jump.connect.agent", "com.netease.uuremote.agent"]
+
+    /// What turns quietedAgents off for an account. Best effort.
+    static func quietAgents(_ user: String) -> String {
+        let uid = "$(/usr/bin/id -u \(user))"
+        return quietedAgents.map { "sudo -n /bin/launchctl disable gui/\(uid)/\($0) >/dev/null 2>&1 || true" }
+            .joined(separator: "\n")
     }
 
     /// A password a person can read and type, for the renter's account:

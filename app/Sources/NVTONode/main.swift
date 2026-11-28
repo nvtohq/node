@@ -332,6 +332,7 @@ final class NodeModel: ObservableObject {
         guard core == nil else { return }
         phase = .running
         StartWithMac.defaultOn()
+        StartWithMac.refresh()
         // A node that falls asleep is offline to renters. While the node
         // runs, idle sleep is held off (the display may still sleep). It is
         // released when the app quits; macOS ends it if the app crashes.
@@ -1009,10 +1010,14 @@ enum StartWithMac {
     }
 
     /// Why the node will not be back by itself after a restart, if it
-    /// will not; nil if it will.
-    static var loginWarning: String? {
+    /// will not; nil if it will. Read while the menu is drawn, so it only
+    /// reads what is at hand: FileVault's state is found once, off the main
+    /// thread, at launch (refresh). Asking fdesetup here, as 0.1.27 did,
+    /// let the menu be drawn again while it waited, which asked again from
+    /// inside the first question and ended the app at every launch.
+    @MainActor static var loginWarning: String? {
         if SMAppService.mainApp.status != .enabled { return nil }
-        if fileVaultOn { return "After a restart this Mac waits for a password (FileVault is on), and the node stays offline until someone logs in." }
+        if fileVaultOn == true { return "After a restart this Mac waits for a password (FileVault is on), and the node stays offline until someone logs in." }
         if !autoLogin { return "After a restart this Mac waits at the login window, and the node stays offline until someone logs in. To avoid that, turn on automatic login in System Settings > Users & Groups." }
         return nil
     }
@@ -1023,8 +1028,18 @@ enum StartWithMac {
         return user == NSUserName()
     }
 
-    /// Asked once per run: the menu reads it each time it opens.
-    static let fileVaultOn: Bool = {
+    /// Whether FileVault is on, once refresh has found out; nil until then.
+    @MainActor static var fileVaultOn: Bool?
+
+    /// Finds FileVault's state in the background.
+    @MainActor static func refresh() {
+        Task.detached {
+            let on = isFileVaultOn()
+            await MainActor.run { fileVaultOn = on }
+        }
+    }
+
+    nonisolated static func isFileVaultOn() -> Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/fdesetup")
         p.arguments = ["isactive"]
@@ -1033,7 +1048,7 @@ enum StartWithMac {
         guard (try? p.run()) != nil else { return false }
         p.waitUntilExit()
         return p.terminationStatus == 0
-    }()
+    }
 }
 
 /// Brings the app back after a crash. While the app runs, a launch agent

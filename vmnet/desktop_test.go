@@ -233,3 +233,51 @@ func TestDesktopGateHold(t *testing.T) {
 	}
 	c.Close()
 }
+
+// A viewer that goes leaves the connection to the server open for
+// serverLinger, then it is closed (see serverLinger).
+func TestServerLinger(t *testing.T) {
+	old := serverLinger
+	serverLinger = 300 * time.Millisecond
+	defer func() { serverLinger = old }()
+	host, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	closed := make(chan time.Time, 1)
+	go func() {
+		c, err := host.Accept()
+		if err != nil {
+			return
+		}
+		c.Write([]byte("RFB 003.008\n"))
+		io.Copy(io.Discard, c)
+		closed <- time.Now()
+		c.Close()
+	}()
+	front, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveHostDesktop(ctx, front, host.Addr().String(), nil)
+	v, err := net.Dial("tcp", front.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(v, make([]byte, 12)); err != nil {
+		t.Fatal(err)
+	}
+	left := time.Now()
+	v.Close()
+	select {
+	case at := <-closed:
+		if d := at.Sub(left); d < 250*time.Millisecond {
+			t.Errorf("the server's connection closed %v after the viewer left", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("the server's connection was never closed")
+	}
+}

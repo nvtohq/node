@@ -41,6 +41,19 @@ var (
 	encodingExtendedMouseButtons int32 = -316
 )
 
+// serverLinger is how long the connection to the server stays open after
+// its viewer has gone. The server also ends the whole app when a viewer's
+// connection closes while the machine's display is being torn down and made
+// again, as when the guest restarts its user space or logs out: not then,
+// but at the next viewer's connection (in -[_VZVirtualMachineAccessor
+// addAccessorObserver:], as for a second server). A viewer that reaches the
+// machine through the guest (the browser's, over SSH into it) loses its
+// connection exactly then. Closed after the display has settled, the same
+// connection does no harm (tried on macOS 27.2, node 0.1.24: a restart of
+// the guest's user space takes well under a minute). Nothing is sent on it
+// meanwhile, so the server sends nothing either.
+var serverLinger = 2 * time.Minute
+
 // desktopGate keeps viewers off the host's remote desktop while the
 // machine's network is held (the app's SIGUSR1), as the held network keeps
 // SSH off. The app no longer stops the desktop itself for a hold: giving
@@ -109,7 +122,19 @@ func serveHostDesktop(ctx context.Context, ln net.Listener, target string, gate 
 				log.Printf("remote desktop: %v", err)
 				return
 			}
-			defer h.Close()
+			// The connection to the server outlives the viewer's by
+			// serverLinger (see there), unless the machine is stopping.
+			defer func() {
+				go func() {
+					t := time.NewTimer(serverLinger)
+					defer t.Stop()
+					select {
+					case <-t.C:
+					case <-ctx.Done():
+					}
+					h.Close()
+				}()
+			}()
 			done := make(chan struct{}, 2)
 			go func() {
 				if err := filterViewer(h, c); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {

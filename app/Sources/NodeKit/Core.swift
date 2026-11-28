@@ -17,13 +17,18 @@ public struct CoreEvent: Decodable, Sendable {
     /// The machine's internet bandwidth limits, on "bandwidth" events; 0 is none.
     public let upMbps: Double?
     public let downMbps: Double?
+    /// On "update_required": the platform wants this release or later now,
+    /// and whether it may cut a renter off for it (a security fix).
+    public let minVersion: String?
+    public let urgent: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case event, state, node, addr, lease, sessions
+        case event, state, node, addr, lease, sessions, urgent
         case endsAt = "ends_at"
         case confirmedAt = "confirmed_at"
         case sshKeys = "ssh_keys"
         case upMbps = "up_mbps", downMbps = "down_mbps"
+        case minVersion = "min_version"
     }
 }
 

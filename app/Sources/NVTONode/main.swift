@@ -472,6 +472,8 @@ final class NodeModel: ObservableObject {
             sessionsChanged = Date()
         case "bandwidth":
             MachineController.setBandwidth(upMbps: event.upMbps ?? 0, downMbps: event.downMbps ?? 0, store: store)
+        case "update_required":
+            if let min = event.minVersion { updates.required(min, urgent: event.urgent ?? false) }
         case "lease_state":
             guard coreRunning, leaseSupervisor?.receive(event) == true else { return }
             let previous = lease
@@ -591,6 +593,44 @@ final class Updates: NSObject, SPUUpdaterDelegate, ObservableObject {
         }
     }
 
+    /// The release the platform requires now, while this one is older:
+    /// raised for a security fix. An urgent requirement does not wait for
+    /// a renter (their connection drops for the minute an update takes,
+    /// and their machine carries on), and it is checked for at once rather
+    /// than at the next hourly check.
+    @Published private(set) var required: String?
+    private var requiredUrgent = false
+
+    func required(_ version: String, urgent: Bool) {
+        let mine = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        guard Self.older(mine, than: version) else { return }
+        NSLog("NVTO: the platform requires NVTO Node %@ or later%@", version, urgent ? ", now" : "")
+        required = version
+        requiredUrgent = urgent
+        if waiting != nil {
+            if urgent { installNow() }
+            return
+        }
+        controller?.updater.checkForUpdatesInBackground()
+    }
+
+    /// Whether release a is older than b, reading their numbers (0.1.9 is
+    /// older than 0.1.10). One that cannot be read is older.
+    nonisolated static func older(_ a: String, than b: String) -> Bool {
+        func parts(_ s: String) -> [Int]? {
+            let core = s.trimmingCharacters(in: .whitespaces).drop(while: { $0 == "v" }).prefix(while: { $0.isNumber || $0 == "." })
+            let p = core.split(separator: ".").map { Int($0) }
+            return p.isEmpty || p.contains(nil) ? nil : p.map { $0! }
+        }
+        guard let y = parts(b) else { return false }
+        guard let x = parts(a) else { return true }
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l < r }
+        }
+        return false
+    }
+
     func check() {
         // The owner asked: what they then choose to install goes in now.
         ownerAskedAt = Date()
@@ -612,6 +652,7 @@ final class Updates: NSObject, SPUUpdaterDelegate, ObservableObject {
     /// a connection that looks open may be one that died without saying so.
     private func shouldWait() -> Bool {
         if ownerAsked { return false }
+        if required != nil && requiredUrgent { return false }
         guard model?.renterActive == true else { return false }
         let since = waitingSince ?? Date()
         waitingSince = since
@@ -809,6 +850,9 @@ struct MenuContent: View {
             Button("Rebuild the renters' machine…") { model.rebuildMachine() }
         }
         Button("Open the hosting dashboard") { NSWorkspace.shared.open(URL(string: "https://app.nvto.com/hosting")!) }
+        if let version = updates.required {
+            Text("Security update to \(version) required: installing now")
+        }
         if let version = updates.waiting {
             // Ready, but held back so that a renter is not cut off.
             Text("Update \(version) will install once no renter has been connected for 10 minutes")

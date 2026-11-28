@@ -43,6 +43,10 @@ type event struct {
 	// bandwidth events; zero means no limit.
 	UpMbps   *float64 `json:"up_mbps,omitempty"`
 	DownMbps *float64 `json:"down_mbps,omitempty"`
+	// MinVersion and Urgent are on update_required: the platform wants
+	// this release or later now (see heartbeatResponse.Update).
+	MinVersion string `json:"min_version,omitempty"`
+	Urgent     bool   `json:"urgent,omitempty"`
 }
 
 func leaseEvent(id string, endsAt time.Time, keys []string, confirmedAt time.Time) event {

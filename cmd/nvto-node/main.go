@@ -435,6 +435,9 @@ func cmdRun(args []string) error {
 	// every heartbeat.
 	var probing atomic.Bool
 	var lastAsked time.Time
+	// The last update request passed on to the app, and when.
+	var lastUpdate string
+	var lastUpdateAt time.Time
 	probe := func() {
 		if !probing.CompareAndSwap(false, true) {
 			return
@@ -550,6 +553,14 @@ func cmdRun(args []string) error {
 		if joined := strings.Join(keys, "\n"); lease != "" && joined != lastKeys {
 			lastKeys = joined
 			emit(event{Event: "lease_keys", Lease: lease, SSHKeys: append([]string{}, keys...)})
+		}
+		// Passed on every ten minutes while it stands, so that the app
+		// checks again if a check found nothing yet (the feed is updated a
+		// few minutes after a release).
+		if u := res.Update; u != nil && (u.MinVersion != lastUpdate || time.Since(lastUpdateAt) >= 10*time.Minute) {
+			lastUpdate, lastUpdateAt = u.MinVersion, time.Now()
+			log.Printf("the platform asks for NVTO Node %s or later now", u.MinVersion)
+			emit(event{Event: "update_required", MinVersion: u.MinVersion, Urgent: u.Urgent})
 		}
 		if res.Remeasure && !probing.Load() && time.Since(lastAsked) >= remeasureMinGap {
 			lastAsked = time.Now()

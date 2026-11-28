@@ -22,3 +22,17 @@ func TestHeartbeatRemeasure(t *testing.T) {
 		}
 	}
 }
+
+func TestHeartbeatUpdate(t *testing.T) {
+	var res heartbeatResponse
+	if err := json.Unmarshal([]byte(`{"status":"active","lease":null,"update":{"min_version":"0.1.28","urgent":true}}`), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Update == nil || res.Update.MinVersion != "0.1.28" || !res.Update.Urgent {
+		t.Errorf("update = %+v", res.Update)
+	}
+	res = heartbeatResponse{}
+	if err := json.Unmarshal([]byte(`{"status":"active","lease":null}`), &res); err != nil || res.Update != nil {
+		t.Errorf("no update asked: %+v %v", res.Update, err)
+	}
+}

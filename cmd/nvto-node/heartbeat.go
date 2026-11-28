@@ -21,6 +21,14 @@ type heartbeatResponse struct {
 	// Remeasure is the platform asking for the link to be measured now
 	// rather than at the next scheduled probe.
 	Remeasure bool
+	// Update is the platform asking for the app to update now: this
+	// release is older than its minimum, raised for a security fix.
+	Update *updateRequest
+}
+
+type updateRequest struct {
+	MinVersion string `json:"min_version"`
+	Urgent     bool   `json:"urgent"`
 }
 
 type machineBandwidth struct {
@@ -36,6 +44,7 @@ func (r *heartbeatResponse) UnmarshalJSON(data []byte) error {
 		Lease     json.RawMessage   `json:"lease"`
 		Bandwidth *machineBandwidth `json:"machine_bandwidth"`
 		Remeasure bool              `json:"remeasure"`
+		Update    *updateRequest    `json:"update"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -50,6 +59,6 @@ func (r *heartbeatResponse) UnmarshalJSON(data []byte) error {
 	if lease != nil && (lease.ID == "" || lease.EndsAt.IsZero()) {
 		return errors.New("incomplete heartbeat lease")
 	}
-	r.Status, r.Lease, r.Bandwidth, r.Remeasure = wire.Status, lease, wire.Bandwidth, wire.Remeasure
+	r.Status, r.Lease, r.Bandwidth, r.Remeasure, r.Update = wire.Status, lease, wire.Bandwidth, wire.Remeasure, wire.Update
 	return nil
 }

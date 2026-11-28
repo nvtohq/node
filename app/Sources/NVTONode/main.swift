@@ -331,6 +331,7 @@ final class NodeModel: ObservableObject {
     private func run(binary: URL) {
         guard core == nil else { return }
         phase = .running
+        StartWithMac.defaultOn()
         // A node that falls asleep is offline to renters. While the node
         // runs, idle sleep is held off (the display may still sleep). It is
         // released when the app quits; macOS ends it if the app crashes.
@@ -821,13 +822,13 @@ struct MenuContent: View {
             set: { on in
                 // A node is of use only while it is on: starting with the
                 // Mac is the normal state, and the owner's to switch off.
-                do {
-                    if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-                } catch {
-                    NSLog("NVTO: could not change the login item: \(error)")
-                }
+                StartWithMac.set(on)
                 startsAtLogin = SMAppService.mainApp.status == .enabled
             }))
+            .onAppear { startsAtLogin = SMAppService.mainApp.status == .enabled }
+        if let warning = StartWithMac.loginWarning {
+            Text(warning).lineLimit(3)
+        }
         Divider()
         Button("Quit NVTO Node") {
             Task {
@@ -935,6 +936,60 @@ struct NodeApp: App {
         }
         .windowResizability(.contentSize)
     }
+}
+
+/// Starting the node with the Mac, so that it is back after a restart or a
+/// power cut without the owner. The app is a login item by default: it
+/// turns itself on once, when the node first runs, and never again after
+/// the owner switches it in the menu either way. A login item starts only
+/// once someone logs in, so the menu also says when this Mac waits at the
+/// login window after a restart (no automatic login, or FileVault on, with
+/// which macOS ignores automatic login).
+enum StartWithMac {
+    static let chosenKey = "StartAtLoginChosen"
+
+    static func defaultOn() {
+        guard !UserDefaults.standard.bool(forKey: chosenKey) else { return }
+        UserDefaults.standard.set(true, forKey: chosenKey)
+        guard SMAppService.mainApp.status != .enabled else { return }
+        do { try SMAppService.mainApp.register() } catch { NSLog("NVTO: could not start with the Mac: \(error)") }
+    }
+
+    static func set(_ on: Bool) {
+        UserDefaults.standard.set(true, forKey: chosenKey)
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            NSLog("NVTO: could not change the login item: \(error)")
+        }
+    }
+
+    /// Why the node will not be back by itself after a restart, if it
+    /// will not; nil if it will.
+    static var loginWarning: String? {
+        if SMAppService.mainApp.status != .enabled { return nil }
+        if fileVaultOn { return "After a restart this Mac waits for a password (FileVault is on), and the node stays offline until someone logs in." }
+        if !autoLogin { return "After a restart this Mac waits at the login window, and the node stays offline until someone logs in. To avoid that, turn on automatic login in System Settings > Users & Groups." }
+        return nil
+    }
+
+    static var autoLogin: Bool {
+        let user = CFPreferencesCopyValue("autoLoginUser" as CFString, "com.apple.loginwindow" as CFString, kCFPreferencesAnyUser, kCFPreferencesCurrentHost) as? String
+            ?? (NSDictionary(contentsOfFile: "/Library/Preferences/com.apple.loginwindow.plist")?["autoLoginUser"] as? String)
+        return user == NSUserName()
+    }
+
+    /// Asked once per run: the menu reads it each time it opens.
+    static let fileVaultOn: Bool = {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/fdesetup")
+        p.arguments = ["isactive"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }()
 }
 
 /// Brings the app back after a crash. While the app runs, a launch agent

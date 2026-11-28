@@ -25,11 +25,21 @@ import (
 //
 // Only the viewer's half of RFB is read; the server's is copied as it is.
 // A message this does not know the length of ends the connection: passing
-// it on unread would lose track of where the next one starts.
+// it on unread would lose track of where the next one starts. It knows the
+// messages of the core protocol and the extensions a viewer such as noVNC
+// (the console's remote desktop in a browser) sends once the server says
+// it supports them. The one extension whose messages cannot be told apart
+// without following the server's half, ExtendedMouseButtons (a
+// PointerEvent one byte longer, marked by a bit that otherwise means the
+// eighth button), is taken out of every SetEncodings, so it is never
+// turned on.
 
 // encodingDesktopSize is a variable, not a constant, so that it can be
 // converted to the unsigned number it is sent as.
-var encodingDesktopSize int32 = -223
+var (
+	encodingDesktopSize          int32 = -223
+	encodingExtendedMouseButtons int32 = -316
+)
 
 // desktopGate keeps viewers off the host's remote desktop while the
 // machine's network is held (the app's SIGUSR1), as the held network keeps
@@ -163,15 +173,54 @@ func filterViewer(dst io.Writer, src io.Reader) error {
 			if _, err = io.ReadFull(r, head[:]); err != nil {
 				return err
 			}
-			n := binary.BigEndian.Uint32(head[3:])
+			// A negative length is the Extended Clipboard extension's:
+			// its absolute value is the length.
+			n := int64(int32(binary.BigEndian.Uint32(head[3:])))
+			if n < 0 {
+				n = -n
+			}
 			if n > 1<<24 {
 				return fmt.Errorf("clipboard text of %d bytes", n)
 			}
 			if _, err = dst.Write(append([]byte{kind}, head[:]...)); err == nil {
-				_, err = io.CopyN(dst, r, int64(n))
+				_, err = io.CopyN(dst, r, n)
 			}
 		case 150: // EnableContinuousUpdates
 			err = passWith(dst, r, kind, 9)
+		case 248: // ClientFence: padding, flags, and up to 64 bytes
+			var head [8]byte
+			if _, err = io.ReadFull(r, head[:]); err != nil {
+				return err
+			}
+			if head[7] > 64 {
+				return fmt.Errorf("fence of %d bytes", head[7])
+			}
+			if _, err = dst.Write(append([]byte{kind}, head[:]...)); err == nil {
+				_, err = io.CopyN(dst, r, int64(head[7]))
+			}
+		case 250: // xvp
+			err = passWith(dst, r, kind, 3)
+		case 251: // SetDesktopSize: a 16-byte entry for each screen
+			var head [7]byte
+			if _, err = io.ReadFull(r, head[:]); err != nil {
+				return err
+			}
+			if _, err = dst.Write(append([]byte{kind}, head[:]...)); err == nil {
+				_, err = io.CopyN(dst, r, 16*int64(head[5]))
+			}
+		case 255: // QEMU: only its extended key event (subtype 0)
+			var sub byte
+			if sub, err = r.ReadByte(); err != nil {
+				return err
+			}
+			if sub != 0 {
+				return fmt.Errorf("unknown QEMU message %d", sub)
+			}
+			b := make([]byte, 12)
+			b[0], b[1] = kind, sub
+			if _, err = io.ReadFull(r, b[2:]); err == nil {
+				_, err = dst.Write(b)
+			}
 		default:
 			return fmt.Errorf("unknown message type %d", kind)
 		}
@@ -202,17 +251,22 @@ func setEncodings(dst io.Writer, r io.Reader) error {
 		return err
 	}
 	has := false
+	kept := list[:0]
 	for i := 0; i < n; i++ {
-		if int32(binary.BigEndian.Uint32(list[4*i:])) == encodingDesktopSize {
+		e := int32(binary.BigEndian.Uint32(list[4*i:]))
+		if e == encodingExtendedMouseButtons {
+			continue
+		}
+		if e == encodingDesktopSize {
 			has = true
 		}
+		kept = binary.BigEndian.AppendUint32(kept, uint32(e))
 	}
 	if !has {
-		list = binary.BigEndian.AppendUint32(list, uint32(encodingDesktopSize))
-		n++
+		kept = binary.BigEndian.AppendUint32(kept, uint32(encodingDesktopSize))
 	}
 	msg := []byte{2, 0, 0, 0}
-	binary.BigEndian.PutUint16(msg[2:], uint16(n))
-	_, err := dst.Write(append(msg, list...))
+	binary.BigEndian.PutUint16(msg[2:], uint16(len(kept)/4))
+	_, err := dst.Write(append(msg, kept...))
 	return err
 }

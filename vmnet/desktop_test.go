@@ -78,6 +78,41 @@ func TestFilterAddsDesktopSize(t *testing.T) {
 	}
 }
 
+// What noVNC, the console's browser desktop, sends once a server has said
+// it supports the extensions: each passes as it is, and ExtendedMouseButtons
+// is never asked for.
+func TestFilterKnowsViewerExtensions(t *testing.T) {
+	qemuKey := []byte{255, 0, 0, 1, 0, 0, 0, 'a', 0, 0, 0, 30}
+	fence := []byte{248, 0, 0, 0, 0x80, 0, 0, 3, 3, 'a', 'b', 'c'}
+	xvp := []byte{250, 0, 1, 2}
+	desktopSize := append([]byte{251, 0, 7, 128, 4, 56, 1, 0}, make([]byte, 16)...)
+	// Extended Clipboard: a negative length.
+	clip := []byte{6, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0, 0, 0, 1}
+	var in, want bytes.Buffer
+	in.Write(handshake("RFB 003.008\n"))
+	want.Write(handshake("RFB 003.008\n"))
+	in.Write(encodings(0, -316, -223, -258))
+	want.Write(encodings(0, -223, -258))
+	in.Write(encodings(-316))
+	want.Write(encodings(-223))
+	for _, m := range [][]byte{qemuKey, fence, xvp, desktopSize, clip} {
+		in.Write(m)
+		want.Write(m)
+	}
+	var out bytes.Buffer
+	if err := filterViewer(&out, &in); err != io.EOF {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.Bytes(), want.Bytes()) {
+		t.Errorf("sent\n%v\nwant\n%v", out.Bytes(), want.Bytes())
+	}
+	for _, bad := range [][]byte{{255, 1, 0, 0}, {248, 0, 0, 0, 0, 0, 0, 0, 65}} {
+		if err := filterViewer(io.Discard, bytes.NewReader(append(handshake("RFB 003.008\n"), bad...))); err == nil || err == io.EOF {
+			t.Errorf("%v was passed on: %v", bad, err)
+		}
+	}
+}
+
 func TestFilterStopsAtUnknownMessages(t *testing.T) {
 	in := bytes.NewReader(append(handshake("RFB 003.008\n"), 99, 1, 2, 3))
 	if err := filterViewer(io.Discard, in); err == nil || err == io.EOF {

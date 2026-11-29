@@ -73,14 +73,20 @@ public enum NVTOMark {
 
 /// The mark for the menu bar, in one colour as a template image so macOS
 /// tints it for light and dark menu bars. The two apps sit side by side in
-/// the menu bar, so they differ in shape: Connect shows the bare mark, the
-/// Node app the mark cut out of a solid tile (this Mac is a node).
+/// the menu bar, so each shows the mark split along its diagonal, one half
+/// solid and the other a field of squares over the chip's whole outline:
+/// the Node app solid below (the half that stands on the desk), Connect
+/// solid above. The squares are 1 pt on a 2 pt pitch, so they fall on whole
+/// pixels on Retina and non-Retina screens alike and stay crisp; dots or
+/// finer patterns there turn grey (compared at 16 pt before choosing).
 public enum MenuBarMark {
     /// none: working normally. dot: in use (a connection or a lease).
     /// ring: waiting on the platform (a new node not yet approved).
     /// dimmed: off or not working.
     public enum Badge { case none, dot, ring, dimmed }
-    public enum Style { case plain, tile }
+    /// plain: the bare mark. node: solid below the diagonal, squares above.
+    /// connect: squares below, solid above.
+    public enum Style { case plain, node, connect }
 
     public static func image(style: Style = .plain, badge: Badge = .none, height: CGFloat = 16) -> NSImage {
         let size = NSSize(width: height, height: height)
@@ -92,13 +98,10 @@ public enum MenuBarMark {
             switch style {
             case .plain:
                 NVTOMark.fill(in: box, context: ctx)
-            case .tile:
-                let tile = box.insetBy(dx: height * 0.03, dy: height * 0.03)
-                ctx.addPath(CGPath(roundedRect: tile, cornerWidth: height * 0.26, cornerHeight: height * 0.26, transform: nil))
-                ctx.fillPath()
-                ctx.setBlendMode(.clear)
-                NVTOMark.fill(in: box.insetBy(dx: height * 0.17, dy: height * 0.17), context: ctx)
-                ctx.setBlendMode(.normal)
+            case .node:
+                split(box, solidBelow: true, context: ctx)
+            case .connect:
+                split(box, solidBelow: false, context: ctx)
             }
             if badge == .dot {
                 // A connection or a lease: a solid dot on the cut top-right
@@ -128,5 +131,57 @@ public enum MenuBarMark {
         }
         img.isTemplate = true
         return img
+    }
+
+    /// The diagonal runs from the top-left corner to the bottom-right (the
+    /// context is flipped, y down); "below" is the side with y > x.
+    static func split(_ box: CGRect, solidBelow: Bool, context ctx: CGContext) {
+        func half(below: Bool) {
+            let p = CGMutablePath()
+            if below {
+                p.addLines(between: [CGPoint(x: box.minX, y: box.minY), CGPoint(x: box.maxX, y: box.maxY), CGPoint(x: box.minX, y: box.maxY)])
+            } else {
+                p.addLines(between: [CGPoint(x: box.minX, y: box.minY), CGPoint(x: box.maxX, y: box.minY), CGPoint(x: box.maxX, y: box.maxY)])
+            }
+            p.closeSubpath()
+            ctx.addPath(p)
+            ctx.clip()
+        }
+        // The solid half: the mark itself, its cuts and all.
+        ctx.saveGState()
+        half(below: solidBelow)
+        NVTOMark.fill(in: box, context: ctx)
+        ctx.restoreGState()
+        // The other half: squares over the chip's outline (the mark without
+        // its inner cuts), kept a point clear of the diagonal.
+        ctx.saveGState()
+        half(below: !solidBelow)
+        let k = box.width / 1024
+        let outline: [(CGFloat, CGFloat)] = [(224, 0), (800, 0), (1024, 224), (1024, 800), (800, 1024), (224, 1024), (0, 800), (0, 224)]
+        let chip = CGMutablePath()
+        chip.addLines(between: outline.map { CGPoint(x: box.minX + $0.0 * k, y: box.minY + $0.1 * k) })
+        chip.closeSubpath()
+        ctx.addPath(chip)
+        ctx.clip()
+        let gap: CGFloat = 1.41421
+        let clear = CGMutablePath()
+        if solidBelow {
+            clear.addLines(between: [CGPoint(x: box.minX + gap, y: box.minY), CGPoint(x: box.maxX + gap, y: box.minY), CGPoint(x: box.maxX + gap, y: box.maxY)])
+        } else {
+            clear.addLines(between: [CGPoint(x: box.minX, y: box.minY + gap), CGPoint(x: box.maxX, y: box.maxY + gap), CGPoint(x: box.minX, y: box.maxY + gap)])
+        }
+        clear.closeSubpath()
+        ctx.addPath(clear)
+        ctx.clip()
+        var y = box.minY
+        while y < box.maxY {
+            var x = box.minX
+            while x < box.maxX {
+                ctx.fill(CGRect(x: x, y: y, width: 1, height: 1))
+                x += 2
+            }
+            y += 2
+        }
+        ctx.restoreGState()
     }
 }

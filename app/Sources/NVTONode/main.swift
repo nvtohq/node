@@ -1091,7 +1091,7 @@ struct Launcher: View {
     var body: some View {
         // The NVTO mark: with a dot while rented, dimmed while the node
         // is not open to renters.
-        Image(nsImage: MenuBarMark.image(style: .tile, badge: model.badge))
+        Image(nsImage: MenuBarMark.image(style: .node, badge: model.badge))
             .onAppear {
                 model.start()
                 if model.needsWindow {

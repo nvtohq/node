@@ -30,12 +30,12 @@ final class NodeModel: ObservableObject {
         case failed(String)
     }
 
-    @Published var phase: Phase = .checking
+    @Published var phase: Phase = .checking { didSet { noteHealth() } }
     @Published var note = ""
-    @Published var coreRunning = false
+    @Published var coreRunning = false { didSet { noteHealth() } }
     @Published var nodeStatus = "unknown"
     @Published var gate = "off"
-    @Published var lease: String?
+    @Published var lease: String? { didSet { noteHealth() } }
     @Published var leaseEnds: Date?
     @Published var machine = "not started"
     @Published var lastLog = ""
@@ -43,7 +43,7 @@ final class NodeModel: ObservableObject {
     @Published var setupMachine: VZVirtualMachine?
     /// The machine was cut off the network for abuse, and what has come of
     /// telling the platform.
-    @Published var abuse: AbuseRecord?
+    @Published var abuse: AbuseRecord? { didSet { noteHealth() } }
     @Published var abuseStatus = ""
     /// The owner's emergency stop: the lease it is for (fixed when the
     /// window opens), and how it went.
@@ -61,6 +61,33 @@ final class NodeModel: ObservableObject {
     @Published var hostingOff = false
     @Published var pausedUntil: Date?
     private var reporter: AbuseReporter?
+
+    /// The model of this launch, for the launch check (LaunchGuard) at the
+    /// bottom of this file.
+    static weak var current: NodeModel?
+    /// The machine's state as the controller last reported it.
+    private var machineState: MachineController.State? { didSet { noteHealth() } }
+    /// How this launch is doing: whether it serves, or could (LaunchHealth).
+    private(set) var launchHealth = LaunchHealth()
+
+    private func noteHealth() { launchHealth.observe(healthSample, at: Date()) }
+
+    /// What LaunchHealth judges, from what the model knows now.
+    var healthSample: LaunchHealth.Sample {
+        let machine: LaunchHealth.Machine
+        switch machineState {
+        case .ready: machine = .ready
+        // Wanted only for a confirmed lease: the controller leaves its
+        // machine suspended until the platform confirms one. A machine cut
+        // off for abuse is refused on purpose, which is no failure.
+        case .starting, .failed, nil: machine = lease != nil && abuse == nil ? .wanted : .idle
+        case .noBase, .suspended, .paused: machine = .idle
+        }
+        // Setup waits on the owner or on a download; but an app without its
+        // core cannot get anywhere, which is the release's doing.
+        let setup = phase != .running && Self.coreBinary() != nil
+        return LaunchHealth.Sample(setup: setup, coreRunning: coreRunning, machine: machine)
+    }
 
     /// The menu bar mark's badge: a dot while rented, a hollow ring while
     /// the platform has yet to approve the node, plain while it is open to
@@ -166,6 +193,8 @@ final class NodeModel: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        Self.current = self
+        noteHealth()
         Watchdog.arm()
         updates.start(model: self)
         advance()
@@ -358,7 +387,10 @@ final class NodeModel: ObservableObject {
         }
         do {
             let controller = try MachineController(store: store)
-            controller.onChange = { [weak self] state in self?.machine = Self.describe(state) }
+            controller.onChange = { [weak self] state in
+                self?.machine = Self.describe(state)
+                self?.machineState = state
+            }
             // A machine cut off for abuse is reported to the platform, which
             // ends the lease; the machine is discarded on its word, like any
             // lease that ends.
@@ -1274,12 +1306,38 @@ if Bundle.main.bundlePath.hasPrefix("/Applications/"), !launchVersion.isEmpty {
             NSLog("NVTO: could not go back to %@: %@", kept, "\(error)")
         }
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + LaunchGuard.stable) {
-        launchGuard.stayedUp(version: launchVersion)
-    }
-    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + LaunchGuard.keep) {
-        do { try launchGuard.keep(app: Bundle.main.bundleURL, version: launchVersion) }
-        catch { NSLog("NVTO: could not keep this release to go back to: %@", "\(error)") }
+    // From `stable` on, the launch is judged every 30 s until it has both
+    // counted as up and been kept: alive is not enough, it must serve or be
+    // able to (LaunchHealth). One that does not keeps its failed launches,
+    // so the next launches count on towards going back, and is not kept.
+    let launchedAt = Date()
+    Task { @MainActor in
+        try? await Task.sleep(nanoseconds: UInt64(LaunchGuard.stable * 1_000_000_000))
+        var countedUp = false
+        var lastReason: String?
+        while true {
+            let verdict = NodeModel.current?.launchHealth.verdict(at: Date()) ?? .unproven("the app has not started")
+            let steps = LaunchGuard.steps(uptime: Date().timeIntervalSince(launchedAt), verdict: verdict)
+            if steps.stayedUp, !countedUp {
+                countedUp = true
+                launchGuard.stayedUp(version: launchVersion)
+                NSLog("NVTO: NVTO Node %@ counts as up (%@)", launchVersion, verdict == .setup ? "being set up" : "serving")
+            }
+            if steps.keep {
+                // Tried once, as before: a copy that cannot be made now is
+                // not retried every 30 s.
+                await Task.detached(priority: .utility) {
+                    do { try launchGuard.keep(app: Bundle.main.bundleURL, version: launchVersion) }
+                    catch { NSLog("NVTO: could not keep this release to go back to: %@", "\(error)") }
+                }.value
+                break
+            }
+            if case .unproven(let why) = verdict, why != lastReason {
+                lastReason = why
+                NSLog("NVTO: NVTO Node %@ not yet shown to work: %@", launchVersion, why)
+            }
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+        }
     }
 }
 

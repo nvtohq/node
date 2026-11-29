@@ -4,8 +4,9 @@ import Foundation
 /// up. An update that ends the app at every launch (0.1.27 did, in its
 /// menu) cannot replace itself: it is gone before the updater looks. So
 /// each launch is counted before anything else runs, a launch that lasts
-/// `stable` clears the count, and a release that ran for `keep` is copied
-/// aside as the one to go back to. A release that fails `failures` launches
+/// `stable` and does its work (LaunchHealth) clears the count, and a
+/// release that ran for `keep` and served, or was able to, is copied aside
+/// as the one to go back to. A release that only stays alive is not enough. A release that fails `failures` launches
 /// in a row is put back to that copy, and marked so that the updater does
 /// not install it again (a newer release is installed as usual).
 public struct LaunchGuard {
@@ -125,5 +126,125 @@ public struct LaunchGuard {
         try p.run()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+}
+
+/// Whether this launch of a release is doing its work, for LaunchGuard: a
+/// release that stays alive but cannot serve (its core does not run, or the
+/// renter's machine never comes up) must neither clear its failed launches
+/// nor be kept as the one to go back to.
+///
+/// The rule, chosen to blame the release only for what is the release's:
+/// - The core must have been running without a break for `coreSteady`. The
+///   core runs whether or not the network or the platform is there (it
+///   retries them), and exits only for a crash or a broken state of its
+///   own; so a core that cannot stay up is held against the release.
+/// - The machine is judged only while it is wanted: a lease is held and
+///   confirmed, the machine is not cut off for abuse, and there is a base to
+///   make it from. Waiting for a confirmation (suspended, paused), no lease
+///   (idle) and no base are nothing to run, not failures; a lost network or
+///   a platform that is down lead there (the lease is suspended), so they
+///   never count against the release.
+/// - A wanted machine has `machineGrace` to become ready (its boot waits up
+///   to 3 minutes for SSH, and failures are retried); once it has been
+///   ready in this launch, the release has shown it can run one.
+/// - During setup (enrolling, downloading or installing macOS, its first
+///   run) there is nothing yet to judge: the launch clears its failures, as
+///   before, but is not kept, as it has not shown that it can serve.
+///
+/// An unhealthy launch does nothing by itself: it is not counted as up, so
+/// its failures stay and the next launches (a restart, the watchdog, a
+/// reboot) count on towards going back; and it is never kept. It is checked
+/// again as it runs, so a launch that comes good later (a lease arrives and
+/// its machine is ready) counts then.
+public struct LaunchHealth: Equatable, Sendable {
+    public static let coreSteady: TimeInterval = 120
+    public static let machineGrace: TimeInterval = 900
+
+    public enum Machine: Equatable, Sendable {
+        /// Nothing to run: no lease, waiting for its confirmation, no base,
+        /// or cut off for abuse.
+        case idle
+        /// A machine is wanted and is not ready (starting, or failed and
+        /// being retried).
+        case wanted
+        case ready
+    }
+
+    public struct Sample: Equatable, Sendable {
+        /// Still being set up: not yet hosting.
+        public var setup: Bool
+        public var coreRunning: Bool
+        public var machine: Machine
+
+        public init(setup: Bool, coreRunning: Bool, machine: Machine) {
+            self.setup = setup
+            self.coreRunning = coreRunning
+            self.machine = machine
+        }
+    }
+
+    public enum Verdict: Equatable, Sendable {
+        /// Serving, or able to: counts as up, and may be kept.
+        case healthy
+        /// Being set up: counts as up, never kept.
+        case setup
+        /// Not (yet) shown to work, and why.
+        case unproven(String)
+    }
+
+    public private(set) var last: Sample?
+    public private(set) var coreUpSince: Date?
+    public private(set) var machineWantedSince: Date?
+    public private(set) var machineWasReady = false
+
+    public init() {}
+
+    /// Records the state at now; called on every change of it.
+    public mutating func observe(_ sample: Sample, at now: Date) {
+        last = sample
+        if sample.coreRunning { if coreUpSince == nil { coreUpSince = now } } else { coreUpSince = nil }
+        switch sample.machine {
+        case .ready: machineWasReady = true; machineWantedSince = nil
+        case .wanted: if machineWantedSince == nil { machineWantedSince = now }
+        case .idle: machineWantedSince = nil
+        }
+    }
+
+    /// The launch as it stands at now, from what was observed.
+    public func verdict(at now: Date) -> Verdict {
+        guard let last else { return .unproven("nothing observed yet") }
+        if last.setup { return .setup }
+        guard let up = coreUpSince, now.timeIntervalSince(up) >= Self.coreSteady else {
+            return .unproven("the core has not stayed running for \(Int(Self.coreSteady)) s")
+        }
+        if machineWasReady { return .healthy }
+        if let wanted = machineWantedSince {
+            return now.timeIntervalSince(wanted) >= Self.machineGrace
+                ? .unproven("the machine has not become ready in \(Int(Self.machineGrace)) s")
+                : .unproven("the machine is starting")
+        }
+        return .healthy
+    }
+}
+
+extension LaunchGuard {
+    /// What to do about a launch that has run for uptime, judged verdict.
+    public struct Steps: Equatable, Sendable {
+        /// Clear its failed launches (stayedUp).
+        public var stayedUp: Bool
+        /// Keep it as the release to go back to.
+        public var keep: Bool
+    }
+
+    /// Nothing before `stable`; then a healthy launch, or one being set up,
+    /// counts as up, and a healthy one that has run for `keep` is kept.
+    public static func steps(uptime: TimeInterval, verdict: LaunchHealth.Verdict) -> Steps {
+        guard uptime >= stable else { return Steps(stayedUp: false, keep: false) }
+        switch verdict {
+        case .healthy: return Steps(stayedUp: true, keep: uptime >= keep)
+        case .setup: return Steps(stayedUp: true, keep: false)
+        case .unproven: return Steps(stayedUp: false, keep: false)
+        }
     }
 }

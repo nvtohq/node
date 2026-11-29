@@ -19,9 +19,9 @@ import Virtualization
 /// runs the same and simply keeps the guest's Screen Sharing.
 ///
 /// The server listens on every interface and has no option to choose one.
-/// Once it is up, its listening socket is bound to the loopback interface
-/// (IP_BOUND_IF), so only this Mac reaches it. If that cannot be done the
-/// server is stopped again.
+/// Once it is up, each of its listening sockets is bound to the loopback
+/// interface (IP_BOUND_IF, IPV6_BOUND_IF), so only this Mac reaches it. If
+/// any one of them cannot be, the server is stopped again.
 ///
 /// Renters never reach it directly. A viewer that sends SetEncodings
 /// without the DesktopSize pseudo-encoding makes the server stop this whole
@@ -116,18 +116,43 @@ public final class HostDesktop {
             if let machine { call(server, "setVirtualMachine:", object: machine) }
             call(server, "start")
             // The port is reported once the server is listening; a port in
-            // use leaves it at 0 with the state failed (2).
+            // use leaves it at 0 with the state failed (2). Polled often,
+            // because until the sockets are restricted below they are open
+            // on every interface: the shorter the poll, the shorter that is.
             var port: UInt16 = 0
-            for _ in 0..<20 {
+            for _ in 0..<200 {
                 port = portOf(server)
                 if port != 0 || stateOf(server) == 2 { break }
-                try await Task.sleep(nanoseconds: 100_000_000)
+                try await Task.sleep(nanoseconds: 10_000_000)
             }
             if port == config.port {
-                // Until this returns the port is open on every interface,
-                // behind the password, for a few milliseconds.
-                guard restrictToLoopback(port: port) > 0 else {
+                // What remains of the window: from the server's listen()
+                // to the restriction here, the port is reachable from every
+                // interface, behind the VNC password (eight random
+                // characters, per machine), for the length of one poll
+                // (about 10 ms) and a scan of this process's descriptors.
+                // An app cannot close it from outside: a packet filter
+                // (pf) or the application firewall needs an administrator,
+                // the server takes no address to listen on, and its sockets
+                // do not exist before start. A connection accepted in that
+                // window is not undone by the restriction; the password is
+                // what stands in front of it.
+                //
+                // Every listener on the port must be restricted: one left
+                // open (an IPv4 socket beside the IPv6 one, say) would be
+                // the whole server on every interface. It is checked again
+                // a moment later in case the server opens another lazily.
+                let first = restrictToLoopback(port: port)
+                guard first.complete else {
                     call(server, "stop")
+                    NSLog("NVTO machine: remote desktop not limited to this Mac (%d of %d listeners); stopped", first.restricted, first.listeners)
+                    throw Failure.notRestricted
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                let again = restrictToLoopback(port: port)
+                guard again.complete else {
+                    call(server, "stop")
+                    NSLog("NVTO machine: remote desktop not limited to this Mac on the second check (%d of %d listeners); stopped", again.restricted, again.listeners)
                     throw Failure.notRestricted
                 }
                 return HostDesktop(server: server, port: port)
@@ -232,35 +257,84 @@ public final class HostDesktop {
 
     // MARK: - Loopback only
 
+    /// How many sockets listen on the port, and how many of them were
+    /// bound to loopback and read back as bound.
+    public struct Restriction: Equatable, Sendable {
+        public var listeners: Int
+        public var restricted: Int
+
+        /// Every listener is restricted, and there is at least one (none
+        /// means the server was not found, which is no proof of anything).
+        public var complete: Bool { listeners > 0 && restricted == listeners }
+    }
+
+    /// The descriptors of a process, as restrictToLoopback sees them; a
+    /// seam so that the counting can be tested with made-up sockets.
+    struct Sockets {
+        /// The descriptors to look at.
+        var descriptors: () -> [Int32]
+        /// The address family and local port, for a bound socket.
+        var local: (Int32) -> (family: Int32, port: UInt16)?
+        /// Whether the socket may accept connections: a connected viewer
+        /// on the same port is not the listener.
+        var listening: (Int32) -> Bool
+        /// Binds the socket to the interface and reads it back; true when
+        /// it reads back as bound to it.
+        var bind: (_ fd: Int32, _ family: Int32, _ interface: UInt32) -> Bool
+
+        /// This process's own descriptors.
+        static var process: Sockets { Sockets(
+            descriptors: { Array(Int32(0)..<Int32(getdtablesize())) },
+            local: { fd in
+                var local = sockaddr_storage()
+                var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let named = withUnsafeMutablePointer(to: &local) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }
+                guard named == 0, let port = HostDesktop.localPort(local) else { return nil }
+                return (Int32(local.ss_family), port)
+            },
+            listening: { fd in
+                // Darwin does not answer SO_ACCEPTCONN, so: a TCP socket
+                // without a peer. One only bound (never listening) counts
+                // too, which errs on the safe side: it is bound as well.
+                var type: Int32 = 0
+                var typeLength = socklen_t(MemoryLayout<Int32>.size)
+                guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeLength) == 0, type == SOCK_STREAM else { return false }
+                var peer = sockaddr_storage()
+                var peerLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                return withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &peerLength) } } != 0
+            },
+            bind: { fd, family, interface in
+                // On an IPv6 socket the IPv6 option also covers IPv4
+                // arriving on it (dual stack).
+                let (level, option) = family == AF_INET6 ? (IPPROTO_IPV6, IPV6_BOUND_IF) : (IPPROTO_IP, IP_BOUND_IF)
+                var index = interface
+                guard setsockopt(fd, level, option, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0 else { return false }
+                var check: UInt32 = 0
+                var checkLength = socklen_t(MemoryLayout<UInt32>.size)
+                return getsockopt(fd, level, option, &check, &checkLength) == 0 && check == interface
+            }) }
+    }
+
     /// Binds every listening socket of this process on port to the
     /// loopback interface, so that connections arriving on any other
-    /// interface are dropped by the kernel. Returns how many were bound and
-    /// read back as bound; 0 means the server could not be found.
-    nonisolated static func restrictToLoopback(port: UInt16) -> Int {
-        let loopback = UInt32(if_nametoindex("lo0"))
-        guard loopback != 0 else { return 0 }
-        var restricted = 0
-        for fd in Int32(0)..<Int32(getdtablesize()) {
-            var local = sockaddr_storage()
-            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            let named = withUnsafeMutablePointer(to: &local) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }
-            guard named == 0, localPort(local) == port else { continue }
-            // A connected socket on the same port is a viewer, not the
-            // listener.
-            var peer = sockaddr_storage()
-            var peerLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            let connected = withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &peerLength) } }
-            guard connected != 0 else { continue }
-            // On an IPv6 socket the IPv6 option also covers IPv4 arriving
-            // on it (dual stack).
-            let (level, option) = local.ss_family == sa_family_t(AF_INET6) ? (IPPROTO_IPV6, IPV6_BOUND_IF) : (IPPROTO_IP, IP_BOUND_IF)
-            var index = loopback
-            guard setsockopt(fd, level, option, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0 else { continue }
-            var check: UInt32 = 0
-            var checkLength = socklen_t(MemoryLayout<UInt32>.size)
-            if getsockopt(fd, level, option, &check, &checkLength) == 0, check == loopback { restricted += 1 }
+    /// interface are dropped by the kernel. Says how many listen there and
+    /// how many were bound; only `complete` means the port is this Mac's
+    /// alone. A socket already bound is bound again, harmlessly, and counts.
+    nonisolated static func restrictToLoopback(port: UInt16) -> Restriction {
+        restrictToLoopback(port: port, sockets: .process, loopback: UInt32(if_nametoindex("lo0")))
+    }
+
+    nonisolated static func restrictToLoopback(port: UInt16, sockets: Sockets, loopback: UInt32) -> Restriction {
+        var result = Restriction(listeners: 0, restricted: 0)
+        for fd in sockets.descriptors() {
+            guard let local = sockets.local(fd), local.port == port,
+                  local.family == AF_INET || local.family == AF_INET6, sockets.listening(fd) else { continue }
+            result.listeners += 1
+            // Without a loopback interface nothing can be restricted, and
+            // the listener stays counted as open.
+            if loopback != 0, sockets.bind(fd, local.family, loopback) { result.restricted += 1 }
         }
-        return restricted
+        return result
     }
 
     nonisolated static func localPort(_ address: sockaddr_storage) -> UInt16? {

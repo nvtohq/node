@@ -1,4 +1,6 @@
 import AppKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import NodeKit
 import ServiceManagement
 import Sparkle
@@ -135,6 +137,17 @@ final class NodeModel: ObservableObject {
     private var stateDirectory: URL? { environment["NVTO_NODE_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) } }
     private var api: String { environment["NVTO_API"] ?? "https://app.nvto.com" }
 
+    /// Pairing, the main way to connect this Mac: the setup window shows a
+    /// QR code and a code, the owner approves on a phone or computer where
+    /// they are signed in, then confirms here. The enroll token it gives is
+    /// used exactly as a pasted enroll code.
+    private(set) lazy var pairing: PairingFlow = {
+        let base = URL(string: api) ?? URL(string: "https://app.nvto.com")!
+        let flow = PairingFlow(client: PairingClient(base: base))
+        flow.onEnrollToken = { [weak self] token in self?.enroll(code: token) }
+        return flow
+    }()
+
     /// What the machine's disk will be on this Mac, for the setup window.
     var diskPlan: String {
         let free = store.freeGB()
@@ -204,6 +217,8 @@ final class NodeModel: ObservableObject {
             let result = cli.enroll(code: code, api: api, force: force)
             await MainActor.run {
                 if result.succeeded {
+                    // Enrolled: a pairing still on offer is not needed.
+                    self.pairing.abandon()
                     self.advance()
                 } else {
                     self.note = result.message
@@ -737,6 +752,8 @@ struct MachineView: NSViewRepresentable {
 struct SetupView: View {
     @ObservedObject var model: NodeModel
     @State private var code = ""
+    /// The owner chose to paste an enroll code rather than pair.
+    @State private var useCode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -751,13 +768,22 @@ struct SetupView: View {
                 ProgressView(model.phase == .finishing ? "Preparing the machine" : "Checking this Mac")
             case .enroll, .enrolling:
                 Text("Connect this Mac").font(.title2).bold()
-                Text("Open the hosting dashboard at app.nvto.com, choose Add a node, and paste the code it gives you. The code works once.")
-                TextField("Enroll code", text: $code).textFieldStyle(.roundedBorder).disabled(model.phase == .enrolling)
-                HStack {
-                    Button("Open the dashboard") { NSWorkspace.shared.open(URL(string: "https://app.nvto.com/hosting")!) }
-                    Spacer()
-                    Button(model.phase == .enrolling ? "Connecting" : "Connect") { model.enroll(code: code) }
-                        .keyboardShortcut(.defaultAction).disabled(model.phase == .enrolling || code.isEmpty)
+                if useCode {
+                    Text("Open the hosting dashboard at app.nvto.com, choose Add a node, and paste the code it gives you. The code works once.")
+                    TextField("Enroll code", text: $code).textFieldStyle(.roundedBorder).disabled(model.phase == .enrolling)
+                    HStack {
+                        Button("Open the dashboard") { NSWorkspace.shared.open(URL(string: "https://app.nvto.com/hosting")!) }
+                        Spacer()
+                        Button(model.phase == .enrolling ? "Connecting" : "Connect") { model.enroll(code: code) }
+                            .keyboardShortcut(.defaultAction).disabled(model.phase == .enrolling || code.isEmpty)
+                    }
+                    Button("Pair with a QR code instead") { useCode = false }
+                        .buttonStyle(.link).disabled(model.phase == .enrolling)
+                } else if model.phase == .enrolling {
+                    ProgressView("Connecting this Mac to NVTO")
+                } else {
+                    PairingStep(flow: model.pairing)
+                    Button("Use an enroll code instead") { useCode = true }.buttonStyle(.link)
                 }
             case .machineIntro:
                 Text("Create the machine renters will use").font(.title2).bold()
@@ -803,6 +829,102 @@ struct SetupView: View {
         }
         .padding(24)
         .frame(minWidth: 520, alignment: .leading)
+    }
+}
+
+/// The pairing step: a QR code and a code while the pairing waits, then
+/// the question whether the account that approved it is the owner's.
+/// Pairing is followed only while this is on screen.
+struct PairingStep: View {
+    @ObservedObject var flow: PairingFlow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            switch flow.state {
+            case .idle, .starting:
+                ProgressView("Getting a code from NVTO")
+                    .frame(maxWidth: .infinity, minHeight: 200)
+            case .waiting(let ticket):
+                Text("Scan the QR code with your phone, or open \(ticket.pairPage) on a computer where you are signed in to NVTO and enter the code.")
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .center, spacing: 28) {
+                    QRCodeView(text: ticket.pairURL.absoluteString)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(ticket.code)
+                            .font(.system(size: 36, weight: .semibold, design: .monospaced))
+                            .textSelection(.enabled)
+                        Text("Works until \(ticket.expiresAt.formatted(date: .omitted, time: .shortened))")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if flow.codeChanged {
+                    Text("This is a new code; the previous one no longer works.").foregroundStyle(.secondary)
+                }
+            case .approved(_, let account), .confirming(_, let account):
+                let confirming: Bool = { if case .confirming = flow.state { return true } else { return false } }()
+                Text("Add this Mac to the NVTO account \(account)?").font(.title3).bold()
+                Text("This Mac was approved by someone signed in to NVTO as \(account). Confirm only if that is your account.")
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("Not me") { flow.notMe() }.disabled(confirming)
+                    Button(confirming ? "Confirming" : "Confirm") { flow.confirm() }
+                        .keyboardShortcut(.defaultAction).disabled(confirming)
+                }
+            case .confirmed:
+                ProgressView("Connecting this Mac to NVTO")
+            case .blocked(let why):
+                Text(why).fixedSize(horizontal: false, vertical: true)
+            }
+            if flow.unreachable {
+                Text("Can't reach NVTO. Still trying…").foregroundStyle(.orange)
+            }
+            if let message = flow.message {
+                Text(message).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear { flow.start() }
+        .onDisappear { flow.stop() }
+    }
+}
+
+/// A QR code, black on white whatever the appearance, drawn module for
+/// module (whole pixels, no smoothing) so that a phone reads it easily.
+struct QRCodeView: View {
+    let text: String
+    @State private var image: CGImage?
+    private static let side = 200
+
+    var body: some View {
+        let modules = image?.width ?? 1
+        let scale = max(1, Self.side / modules)
+        let side = CGFloat(image == nil ? Self.side : modules * scale)
+        ZStack {
+            Color.white
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: side, height: side)
+            }
+        }
+        .frame(width: side + 24, height: side + 24)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .accessibilityLabel("QR code for pairing this Mac")
+        .task(id: text) { image = QRCode.image(text) }
+    }
+}
+
+enum QRCode {
+    @MainActor private static let context = CIContext(options: [.useSoftwareRenderer: false])
+
+    /// One pixel per module.
+    @MainActor static func image(_ text: String) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        return context.createCGImage(output, from: output.extent)
     }
 }
 

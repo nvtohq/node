@@ -1,6 +1,6 @@
 import Foundation
 
-/// Runs the Go core's one-shot commands (status, enroll, abuse, stop-lease)
+/// Runs the Go core's one-shot commands (status, key, enroll, abuse, stop-lease)
 /// for the app.
 public struct CoreCLI: Sendable {
     public let binary: URL
@@ -42,7 +42,7 @@ public struct CoreCLI: Sendable {
         let p = Process()
         p.executableURL = binary
         var args = arguments
-        if let dir = stateDirectory, let command = arguments.first, ["status", "enroll", "run", "abuse", "stop-lease"].contains(command) {
+        if let dir = stateDirectory, let command = arguments.first, ["status", "key", "enroll", "run", "abuse", "stop-lease"].contains(command) {
             args += ["-dir", dir.path]
         }
         p.arguments = args
@@ -71,7 +71,18 @@ public struct CoreCLI: Sendable {
         run(["stop-lease", "-lease", lease, "-reason", reason])
     }
 
-    /// Enrolls this Mac with a one-time code from the hosting dashboard.
+    /// The device key this Mac will enroll with (base64 Ed25519), made
+    /// now if need be and kept by the core until it enrolls; nil if the
+    /// core could not give one. Only its public half leaves the core.
+    public func enrollPublicKey() -> String? {
+        let result = run(["key"])
+        let key = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.succeeded, let raw = Data(base64Encoded: key), raw.count == 32 else { return nil }
+        return key
+    }
+
+    /// Enrolls this Mac with a one-time code from the hosting dashboard,
+    /// with the key enrollPublicKey gave if it was asked for.
     public func enroll(code: String, api: String, force: Bool = false) -> Result {
         run(["enroll", "-api", api, "-token", code.trimmingCharacters(in: .whitespacesAndNewlines)] + (force ? ["-force"] : []))
     }

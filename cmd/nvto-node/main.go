@@ -2,6 +2,7 @@
 // platform and then keeps it reported and online.
 //
 //	nvto-node check
+//	nvto-node key [-dir DIR]
 //	nvto-node enroll -api URL -token TOKEN [-name NAME] [-dir DIR]
 //	nvto-node run [-dir DIR]
 //	nvto-node status [-dir DIR]
@@ -107,6 +108,8 @@ func main() {
 	switch os.Args[1] {
 	case "check":
 		err = cmdCheck()
+	case "key":
+		err = cmdKey(os.Args[2:])
 	case "enroll":
 		err = cmdEnroll(os.Args[2:])
 	case "run":
@@ -131,7 +134,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: nvto-node <check|enroll|run|status|service|abuse|stop-lease|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: nvto-node <check|key|enroll|run|status|service|abuse|stop-lease|version> [flags]")
 	os.Exit(2)
 }
 
@@ -252,10 +255,18 @@ func cmdEnroll(args []string) error {
 		return errors.New("not enrolling")
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	// The key `nvto-node key` made, if it did: an enroll token the platform
+	// gave for that key enrolls no other. Otherwise a key of its own.
+	priv, made, err := loadEnrollKey(*dir)
 	if err != nil {
 		return err
 	}
+	if !made {
+		if _, priv, err = ed25519.GenerateKey(rand.Reader); err != nil {
+			return err
+		}
+	}
+	pub := priv.Public().(ed25519.PublicKey)
 	specs := hostinfo.Collect()
 	req := map[string]any{
 		"enroll_token": *token,
@@ -295,6 +306,8 @@ func cmdEnroll(args []string) error {
 	if err := os.WriteFile(identityPath(*dir), b, 0o600); err != nil {
 		return fmt.Errorf("enrolled as %s but could not save identity: %w", res.NodeID, err)
 	}
+	// identity.json holds the key now.
+	os.Remove(enrollKeyPath(*dir))
 	fmt.Printf("enrolled: node %s (%s)\n", res.NodeID, res.Status)
 	return nil
 }

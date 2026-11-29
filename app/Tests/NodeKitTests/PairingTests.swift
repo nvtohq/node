@@ -79,6 +79,15 @@ final class FakePlatform: @unchecked Sendable {
     var unreachable = false
     /// So many requests for a new pairing are refused as rate limited.
     var refuseCreates = 0
+    /// So many confirmations are carried out, but their answer is lost.
+    var loseConfirmReplies = 0
+    /// So many confirmations are answered with something garbled.
+    var garbleConfirmReplies = 0
+    /// What a confirmation is refused with, if it is.
+    var refuseConfirm: (Int, Any)?
+    /// The pairings confirmed, and the device key each confirmation named.
+    private(set) var confirmed: Set<String> = []
+    private(set) var confirmKeys: [String?] = []
 
     static func pollSecret(_ n: Int) -> String { "poll-secret-\(n)-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
     static func qrSecret(_ n: Int) -> String { "qr-secret-\(n)-BBBBBBBBBBBBBBBB" }
@@ -110,6 +119,13 @@ final class FakePlatform: @unchecked Sendable {
             return (200, reply)
         }
         if parts.count == 4, r.method == "POST", parts[3] == "confirm" {
+            let body = (try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any]
+            confirmKeys.append(body?["public_key"] as? String)
+            if let refusal = refuseConfirm { return refusal }
+            // As the platform does: a retry of a confirmation gets the same token.
+            confirmed.insert(id)
+            if loseConfirmReplies > 0 { loseConfirmReplies -= 1; return (-1, nil) }
+            if garbleConfirmReplies > 0 { garbleConfirmReplies -= 1; return (200, ["unexpected": true]) }
             return (200, ["enroll_token": token, "expires_at": iso(Date().addingTimeInterval(1800))])
         }
         if parts.count == 4, r.method == "POST", parts[3] == "cancel" {
@@ -137,13 +153,14 @@ final class PairingTests: XCTestCase {
         PairingClient(base: URL(string: "https://app.nvto.com")!, session: PairingStub.session())
     }
 
-    private func flow(now: @escaping () -> Date = Date.init) -> PairingFlow {
+    private func flow(now: @escaping () -> Date = Date.init, deviceKey: String? = nil) -> PairingFlow {
         var timing = PairingFlow.Timing()
         timing.poll = 0.01
         timing.busy = 0.01
         timing.rateLimited = 0.01
+        timing.confirmRetries = [0.01, 0.01, 0.01]
         let machine = machine
-        return PairingFlow(client: client, machine: { machine }, timing: timing, now: now, log: { [weak self] in self?.logs.append($0) })
+        return PairingFlow(client: client, machine: { machine }, deviceKey: { deviceKey }, timing: timing, now: now, log: { [weak self] in self?.logs.append($0) })
     }
 
     /// Waits until condition holds, or fails.
@@ -273,6 +290,104 @@ final class PairingTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(PairingStub.requests.count, count)
         XCTAssertTrue(PairingStub.requests.dropFirst().allSatisfy { $0.secret == FakePlatform.pollSecret(1) })
+    }
+
+    /// The platform carried out the confirmation, but its answer was lost:
+    /// the app asks again and gets the token, without a new pairing.
+    func testALostConfirmReplyIsAskedAgainForTheSameToken() async {
+        platform.script["pairing-1"] = ["approved"]
+        platform.loseConfirmReplies = 2
+        let flow = flow()
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("approval") { isApproved(flow) }
+        flow.confirm()
+        await until("the token") { !tokens.isEmpty }
+        XCTAssertEqual(tokens, [platform.token])
+        XCTAssertEqual(flow.state, .confirmed)
+        XCTAssertNil(flow.message)
+        XCTAssertEqual(platform.created, 1)
+        let confirms = PairingStub.requests.filter { $0.path == "/v1/pairings/pairing-1/confirm" }
+        XCTAssertEqual(confirms.count, 3)
+        XCTAssertTrue(confirms.allSatisfy { $0.secret == FakePlatform.pollSecret(1) })
+        XCTAssertFalse(PairingStub.requests.contains { $0.path.hasSuffix("/cancel") })
+    }
+
+    func testAGarbledConfirmReplyIsAskedAgain() async {
+        platform.script["pairing-1"] = ["approved"]
+        platform.garbleConfirmReplies = 1
+        let flow = flow()
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("approval") { isApproved(flow) }
+        flow.confirm()
+        await until("the token") { !tokens.isEmpty }
+        XCTAssertEqual(tokens, [platform.token])
+        XCTAssertEqual(platform.created, 1)
+    }
+
+    /// Retries used up: the same pairing stays, and Confirm can be chosen
+    /// again, which gets the token.
+    func testConfirmIsOfferedAgainWhenNoAnswerComes() async {
+        platform.script["pairing-1"] = ["approved"]
+        platform.loseConfirmReplies = 4 // the first and three retries
+        let flow = flow()
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("approval") { isApproved(flow) }
+        flow.confirm()
+        await until("Confirm offered again") { flow.message != nil }
+        XCTAssertTrue(isApproved(flow))
+        XCTAssertEqual(ticket(of: flow)?.id, "pairing-1")
+        XCTAssertEqual(tokens, [])
+        flow.confirm()
+        await until("the token") { !tokens.isEmpty }
+        XCTAssertEqual(tokens, [platform.token])
+        XCTAssertEqual(platform.created, 1)
+        XCTAssertEqual(PairingStub.requests.filter { $0.path == "/v1/pairings/pairing-1/confirm" }.count, 5)
+    }
+
+    /// A definite refusal is not asked again: a new pairing is offered.
+    func testARefusedConfirmationStartsANewPairing() async {
+        platform.script["pairing-1"] = ["approved"]
+        platform.refuseConfirm = (409, ["error": ["code": "enroll_token_used", "message": "its enroll token has been used"]])
+        let flow = flow()
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("approval") { isApproved(flow) }
+        flow.confirm()
+        await until("the second pairing") { ticket(of: flow)?.id == "pairing-2" }
+        XCTAssertEqual(PairingStub.requests.filter { $0.path == "/v1/pairings/pairing-1/confirm" }.count, 1)
+        XCTAssertEqual(tokens, [])
+        XCTAssertNotNil(flow.message)
+        flow.stop()
+    }
+
+    func testTheDeviceKeyIsSentWithEveryConfirmation() async {
+        let key = Data(repeating: 7, count: 32).base64EncodedString()
+        platform.script["pairing-1"] = ["approved"]
+        platform.loseConfirmReplies = 1
+        let flow = flow(deviceKey: key)
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("approval") { isApproved(flow) }
+        flow.confirm()
+        await until("the token") { !tokens.isEmpty }
+        XCTAssertEqual(platform.confirmKeys, [key, key])
+    }
+
+    func testMayRetryConfirm() {
+        for error: PairingError in [.unreachable("timed out"), .badReply, .busy, .refused(status: 502, reason: nil)] {
+            XCTAssertTrue(PairingFlow.mayRetryConfirm(error), "\(error)")
+        }
+        for error: PairingError in [.notFound, .refused(status: 409, reason: "used"), .refused(status: 400, reason: nil)] {
+            XCTAssertFalse(PairingFlow.mayRetryConfirm(error), "\(error)")
+        }
     }
 
     func testAnExpiredPairingIsReplaced() async {

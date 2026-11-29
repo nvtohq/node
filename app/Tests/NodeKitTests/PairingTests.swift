@@ -239,6 +239,16 @@ final class PairingTests: XCTestCase {
         do { _ = try await client.status(forged); XCTFail("answered") } catch { XCTAssertEqual(error as? PairingError, .notFound) }
     }
 
+    /// A refusal carries the platform's own words, from its error shape
+    /// {"error": {"code", "message"}}.
+    func testARefusalCarriesThePlatformsMessage() async throws {
+        let ticket = try await client.create(machine)
+        PairingStub.serve { _ in (409, ["error": ["code": "not_approved", "message": "this pairing is not approved"]]) }
+        do { _ = try await client.confirm(ticket); XCTFail("confirmed") } catch {
+            XCTAssertEqual(error as? PairingError, .refused(status: 409, reason: "this pairing is not approved"))
+        }
+    }
+
     // MARK: - The flow
 
     func testPendingThenApprovedThenConfirmGivesTheToken() async {

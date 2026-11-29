@@ -226,8 +226,13 @@ public struct PairingClient: Sendable {
         case 503: throw PairingError.busy
         case 404: throw PairingError.notFound
         default:
-            struct Problem: Decodable { let error: String? }
-            let reason = (try? JSONDecoder().decode(Problem.self, from: data))?.error
+            // The platform's errors are {"error": {"code": ..., "message": ...}}.
+            struct Problem: Decodable {
+                struct Detail: Decodable { let code: String?; let message: String? }
+                let error: Detail?
+            }
+            let detail = (try? JSONDecoder().decode(Problem.self, from: data))?.error
+            let reason = detail?.message ?? detail?.code
             throw PairingError.refused(status: http.statusCode, reason: reason.map { String($0.prefix(80)) })
         }
     }

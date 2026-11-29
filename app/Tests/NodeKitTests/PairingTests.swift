@@ -1,0 +1,399 @@
+import XCTest
+@testable import NodeKit
+
+/// A stand-in for the platform's pairing API, served through URLProtocol so
+/// that nothing leaves the process.
+final class PairingStub: URLProtocol {
+    struct Seen: Sendable {
+        let method: String
+        let path: String
+        let secret: String?
+        let body: Data
+    }
+    typealias Handler = @Sendable (Seen) -> (Int, Any?)
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: Handler = { _ in (500, nil) }
+    nonisolated(unsafe) private static var seen: [Seen] = []
+
+    static func serve(_ handler: @escaping Handler) {
+        lock.lock(); defer { lock.unlock() }
+        self.handler = handler
+        seen = []
+    }
+
+    static var requests: [Seen] {
+        lock.lock(); defer { lock.unlock() }
+        return seen
+    }
+
+    static func session() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PairingStub.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var body = request.httpBody ?? Data()
+        if body.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buffer, maxLength: buffer.count)
+                if n <= 0 { break }
+                body.append(buffer, count: n)
+            }
+            stream.close()
+        }
+        let seen = Seen(method: request.httpMethod ?? "GET", path: request.url?.path ?? "",
+                        secret: request.value(forHTTPHeaderField: "X-Pairing-Secret"), body: body)
+        Self.lock.lock()
+        Self.seen.append(seen)
+        let handler = Self.handler
+        Self.lock.unlock()
+        let (status, json) = handler(seen)
+        if status < 0 {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if let json { client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: json)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// The platform's side of a few pairings, as the contract has it.
+final class FakePlatform: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var created = 0
+    /// What GET answers for each pairing, in turn; the last one repeats.
+    var script: [String: [String]] = [:]
+    var expiresIn: TimeInterval = 600
+    var token = "enroll-token-SECRET-1"
+    var unreachable = false
+    /// So many requests for a new pairing are refused as rate limited.
+    var refuseCreates = 0
+
+    static func pollSecret(_ n: Int) -> String { "poll-secret-\(n)-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+    static func qrSecret(_ n: Int) -> String { "qr-secret-\(n)-BBBBBBBBBBBBBBBB" }
+    static func code(_ n: Int) -> String { "KQ7M-4TX\(n)" }
+
+    private func iso(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
+
+    func handle(_ r: PairingStub.Seen) -> (Int, Any?) {
+        lock.lock(); defer { lock.unlock() }
+        if unreachable { return (-1, nil) }
+        let parts = r.path.split(separator: "/").map(String.init) // v1, pairings, id?, action?
+        guard parts.count >= 2, parts[0] == "v1", parts[1] == "pairings" else { return (404, ["error": "not_found"]) }
+        if parts.count == 2, r.method == "POST" {
+            if refuseCreates > 0 { refuseCreates -= 1; return (429, ["error": "rate_limited"]) }
+            created += 1
+            let n = created
+            return (201, ["id": "pairing-\(n)", "poll_secret": Self.pollSecret(n), "qr_secret": Self.qrSecret(n),
+                          "code": Self.code(n), "pair_url": "https://app.nvto.com/pair#s=\(Self.qrSecret(n))",
+                          "expires_at": iso(Date().addingTimeInterval(expiresIn))])
+        }
+        let id = parts[2]
+        guard let n = Int(id.dropFirst("pairing-".count)), r.secret == Self.pollSecret(n) else { return (404, ["error": "not_found"]) }
+        if parts.count == 3, r.method == "GET" {
+            var steps = script[id] ?? ["pending"]
+            let status = steps.count > 1 ? steps.removeFirst() : steps[0]
+            script[id] = steps
+            var reply: [String: Any] = ["status": status, "expires_at": iso(Date().addingTimeInterval(expiresIn))]
+            if status == "approved" { reply["account"] = "p•••@gmail.com" }
+            return (200, reply)
+        }
+        if parts.count == 4, r.method == "POST", parts[3] == "confirm" {
+            return (200, ["enroll_token": token, "expires_at": iso(Date().addingTimeInterval(1800))])
+        }
+        if parts.count == 4, r.method == "POST", parts[3] == "cancel" {
+            script[id] = ["cancelled"]
+            return (204, nil)
+        }
+        return (404, ["error": "not_found"])
+    }
+}
+
+@MainActor
+final class PairingTests: XCTestCase {
+    private var platform = FakePlatform()
+    private var logs: [String] = []
+    private let machine = PairingMachine(name: "Studio of P", chip: "Apple M2 Max", memoryGB: 32, cpuCores: 12, macos: "15.5")
+
+    override func setUp() async throws {
+        platform = FakePlatform()
+        logs = []
+        let platform = platform
+        PairingStub.serve { platform.handle($0) }
+    }
+
+    private var client: PairingClient {
+        PairingClient(base: URL(string: "https://app.nvto.com")!, session: PairingStub.session())
+    }
+
+    private func flow(now: @escaping () -> Date = Date.init) -> PairingFlow {
+        var timing = PairingFlow.Timing()
+        timing.poll = 0.01
+        timing.busy = 0.01
+        timing.rateLimited = 0.01
+        let machine = machine
+        return PairingFlow(client: client, machine: { machine }, timing: timing, now: now, log: { [weak self] in self?.logs.append($0) })
+    }
+
+    /// Waits until condition holds, or fails.
+    private func until(_ what: String, timeout: TimeInterval = 5, _ condition: () -> Bool) async {
+        let end = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > end { XCTFail("timed out waiting for \(what)"); return }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    private func ticket(of flow: PairingFlow) -> PairingTicket? {
+        switch flow.state {
+        case .waiting(let t), .approved(let t, _), .confirming(let t, _): return t
+        default: return nil
+        }
+    }
+
+    private func isApproved(_ flow: PairingFlow) -> Bool {
+        if case .approved = flow.state { return true }
+        return false
+    }
+
+    // MARK: - The client
+
+    func testCreatingAPairingSendsThisMacAndReadsTheTicket() async throws {
+        let ticket = try await client.create(machine)
+        XCTAssertEqual(ticket.id, "pairing-1")
+        XCTAssertEqual(ticket.code, "KQ7M-4TX1")
+        XCTAssertEqual(ticket.qrSecret, FakePlatform.qrSecret(1))
+        XCTAssertEqual(ticket.pollSecret, FakePlatform.pollSecret(1))
+        XCTAssertEqual(ticket.pairURL.absoluteString, "https://app.nvto.com/pair#s=\(FakePlatform.qrSecret(1))")
+        XCTAssertEqual(ticket.pairPage, "app.nvto.com/pair")
+        XCTAssertGreaterThan(ticket.expiresAt, Date().addingTimeInterval(500))
+
+        let request = try XCTUnwrap(PairingStub.requests.first)
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.path, "/v1/pairings")
+        XCTAssertNil(request.secret)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(body["name"] as? String, "Studio of P")
+        XCTAssertEqual(body["chip"] as? String, "Apple M2 Max")
+        XCTAssertEqual(body["memory_gb"] as? Int, 32)
+        XCTAssertEqual(body["cpu_cores"] as? Int, 12)
+        XCTAssertEqual(body["macos"] as? String, "15.5")
+        XCTAssertEqual(Set(body.keys), ["name", "chip", "memory_gb", "cpu_cores", "macos"])
+    }
+
+    func testThisMacIsDescribedWithinTheLimits() {
+        let mac = PairingMachine.thisMac()
+        XCTAssertFalse(mac.name.isEmpty)
+        XCTAssertFalse(mac.chip.isEmpty)
+        XCTAssertGreaterThan(mac.memoryGB, 0)
+        XCTAssertGreaterThan(mac.cpuCores, 0)
+        XCTAssertFalse(mac.macos.isEmpty)
+        let long = PairingMachine(name: String(repeating: "n", count: 100), chip: String(repeating: "c", count: 100), memoryGB: 8, cpuCores: 8, macos: String(repeating: "m", count: 50))
+        XCTAssertEqual(long.name.count, 64)
+        XCTAssertEqual(long.chip.count, 64)
+        XCTAssertEqual(long.macos.count, 32)
+    }
+
+    func testTimesWithFractionalSecondsAndOffsetsAreRead() throws {
+        struct T: Decodable { let at: Date }
+        for s in ["2026-11-28T10:00:00Z", "2026-11-28T10:00:00.123456789Z", "2026-11-28T11:00:00+01:00"] {
+            let t = try PairingClient.decoder.decode(T.self, from: Data("{\"at\":\"\(s)\"}".utf8))
+            XCTAssertEqual(t.at.timeIntervalSince1970, 1_795_860_000, accuracy: 1, s)
+        }
+    }
+
+    func testRefusalsAreTold() async {
+        PairingStub.serve { _ in (429, ["error": "rate_limited"]) }
+        do { _ = try await client.create(machine); XCTFail("created") } catch { XCTAssertEqual(error as? PairingError, .rateLimited) }
+        PairingStub.serve { _ in (503, ["error": "busy"]) }
+        do { _ = try await client.create(machine); XCTFail("created") } catch { XCTAssertEqual(error as? PairingError, .busy) }
+    }
+
+    func testThePollSecretIsSentOnEveryCallAboutThePairing() async throws {
+        let ticket = try await client.create(machine)
+        _ = try await client.status(ticket)
+        _ = try await client.confirm(ticket)
+        try await client.cancel(ticket)
+        let about = PairingStub.requests.dropFirst()
+        XCTAssertEqual(about.map(\.method), ["GET", "POST", "POST"])
+        XCTAssertEqual(about.map(\.path), ["/v1/pairings/pairing-1", "/v1/pairings/pairing-1/confirm", "/v1/pairings/pairing-1/cancel"])
+        XCTAssertTrue(about.allSatisfy { $0.secret == FakePlatform.pollSecret(1) })
+        // Nothing secret travels in the address.
+        XCTAssertFalse(about.contains { $0.path.contains("secret") })
+    }
+
+    func testAWrongSecretIsNotFound() async throws {
+        let ticket = try await client.create(machine)
+        let forged = PairingTicket(id: ticket.id, pollSecret: "guess", qrSecret: ticket.qrSecret, code: ticket.code, pairURL: ticket.pairURL, expiresAt: ticket.expiresAt)
+        do { _ = try await client.status(forged); XCTFail("answered") } catch { XCTAssertEqual(error as? PairingError, .notFound) }
+    }
+
+    // MARK: - The flow
+
+    func testPendingThenApprovedThenConfirmGivesTheToken() async {
+        platform.script["pairing-1"] = ["pending", "pending", "approved"]
+        let flow = flow()
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("the code") { ticket(of: flow) != nil }
+        XCTAssertEqual(ticket(of: flow)?.code, "KQ7M-4TX1")
+        XCTAssertFalse(flow.codeChanged)
+        await until("approval") { isApproved(flow) }
+        XCTAssertEqual(flow.state, .approved(ticket(of: flow)!, account: "p•••@gmail.com"))
+        flow.confirm()
+        await until("the token") { !tokens.isEmpty }
+        XCTAssertEqual(tokens, [platform.token])
+        XCTAssertEqual(flow.state, .confirmed)
+        XCTAssertFalse(flow.running)
+        XCTAssertEqual(platform.created, 1)
+        // Polling stopped with the confirmation.
+        let count = PairingStub.requests.count
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(PairingStub.requests.count, count)
+        XCTAssertTrue(PairingStub.requests.dropFirst().allSatisfy { $0.secret == FakePlatform.pollSecret(1) })
+    }
+
+    func testAnExpiredPairingIsReplaced() async {
+        platform.script["pairing-1"] = ["pending", "expired"]
+        let flow = flow()
+        flow.start()
+        await until("the second pairing") { ticket(of: flow)?.id == "pairing-2" }
+        XCTAssertTrue(flow.codeChanged)
+        XCTAssertEqual(ticket(of: flow)?.code, "KQ7M-4TX2")
+        flow.stop()
+    }
+
+    func testACancelledPairingIsReplaced() async {
+        platform.script["pairing-1"] = ["cancelled"]
+        let flow = flow()
+        flow.start()
+        await until("the second pairing") { ticket(of: flow)?.id == "pairing-2" }
+        XCTAssertTrue(flow.codeChanged)
+        flow.stop()
+    }
+
+    func testAPairingPastItsTimeIsReplacedWithoutAsking() async {
+        platform.expiresIn = 600
+        var clock = Date()
+        let flow = flow(now: { clock })
+        flow.start()
+        await until("the first pairing") { ticket(of: flow)?.id == "pairing-1" }
+        clock = clock.addingTimeInterval(3600)
+        await until("the second pairing") { ticket(of: flow)?.id == "pairing-2" }
+        XCTAssertTrue(flow.codeChanged)
+        flow.stop()
+    }
+
+    func testNotMeCancelsAndStartsANewPairing() async {
+        platform.script["pairing-1"] = ["approved"]
+        let flow = flow()
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("approval") { isApproved(flow) }
+        flow.notMe()
+        await until("the second pairing") { ticket(of: flow)?.id == "pairing-2" }
+        XCTAssertTrue(flow.codeChanged)
+        let calls = PairingStub.requests.map { "\($0.method) \($0.path)" }
+        let cancel = calls.firstIndex(of: "POST /v1/pairings/pairing-1/cancel")
+        XCTAssertNotNil(cancel)
+        XCTAssertFalse(calls.contains("POST /v1/pairings/pairing-1/confirm"))
+        // The cancel went before the new pairing was asked for.
+        let creates = calls.indices.filter { calls[$0] == "POST /v1/pairings" }
+        XCTAssertEqual(creates.count, 2)
+        XCTAssertLessThan(cancel!, creates[1])
+        flow.stop()
+        XCTAssertEqual(tokens, [])
+    }
+
+    func testNetworkFailuresAreToldAfterAFewAndThenCleared() async {
+        let flow = flow()
+        flow.start()
+        await until("the first pairing") { ticket(of: flow) != nil }
+        platform.unreachable = true
+        await until("being told") { flow.unreachable }
+        // The pairing on screen stays.
+        XCTAssertEqual(ticket(of: flow)?.id, "pairing-1")
+        platform.unreachable = false
+        await until("recovering") { !flow.unreachable }
+        XCTAssertEqual(ticket(of: flow)?.id, "pairing-1")
+        flow.stop()
+    }
+
+    func testStoppingStopsPollingAndStartingResumesTheSamePairing() async {
+        let flow = flow()
+        flow.start()
+        await until("the first pairing") { ticket(of: flow) != nil }
+        flow.stop()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let count = PairingStub.requests.count
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(PairingStub.requests.count, count)
+        flow.start()
+        await until("polling again") { PairingStub.requests.count > count + 2 }
+        XCTAssertEqual(platform.created, 1)
+        flow.stop()
+    }
+
+    func testARateLimitIsShownAndRetried() async {
+        platform.refuseCreates = 2
+        let flow = flow()
+        flow.start()
+        await until("being told") { if case .blocked = flow.state { return true }; return false }
+        await until("a pairing") { ticket(of: flow) != nil }
+        flow.stop()
+    }
+
+    func testNothingSecretIsLoggedOrPrinted() async {
+        platform.script["pairing-1"] = ["pending", "approved"]
+        platform.script["pairing-2"] = ["expired"]
+        let flow = flow()
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("approval") { isApproved(flow) }
+        let shown = ticket(of: flow)!
+        flow.notMe()
+        await until("the second pairing") { ticket(of: flow)?.id == "pairing-2" }
+        await until("the third pairing") { ticket(of: flow)?.id == "pairing-3" }
+        platform.unreachable = true
+        await until("being told") { flow.unreachable }
+        platform.unreachable = false
+        platform.script["pairing-3"] = ["approved"]
+        await until("approval") { isApproved(flow) }
+        flow.confirm()
+        await until("the token") { !tokens.isEmpty }
+        XCTAssertFalse(logs.isEmpty)
+
+        var secrets = [platform.token]
+        for n in 1...3 {
+            secrets += [FakePlatform.pollSecret(n), FakePlatform.qrSecret(n), FakePlatform.code(n), FakePlatform.code(n).replacingOccurrences(of: "-", with: "")]
+        }
+        var printed = logs
+        printed.append(String(describing: shown))
+        printed.append(String(reflecting: shown))
+        var dumped = ""
+        dump(shown, to: &dumped)
+        printed.append(dumped)
+        printed.append(String(describing: flow.state))
+        printed.append(String(describing: PairingFlow.State.waiting(shown)))
+        printed.append(String(reflecting: PairingFlow.State.approved(shown, account: "p•••@gmail.com")))
+        for line in printed {
+            for secret in secrets {
+                XCTAssertFalse(line.contains(secret), "\(line) gives away a secret")
+            }
+        }
+    }
+}

@@ -170,7 +170,13 @@ final class NodeModel: ObservableObject {
     /// used exactly as a pasted enroll code.
     private(set) lazy var pairing: PairingFlow = {
         let base = URL(string: api) ?? URL(string: "https://app.nvto.com")!
-        let flow = PairingFlow(client: PairingClient(base: base))
+        // The token a confirmation gives enrolls only the key the core
+        // will enroll with.
+        let binary = Self.coreBinary(), dir = stateDirectory
+        let flow = PairingFlow(client: PairingClient(base: base), deviceKey: {
+            guard let binary else { return nil }
+            return await Task.detached { CoreCLI(binary: binary, stateDirectory: dir).enrollPublicKey() }.value
+        })
         flow.onEnrollToken = { [weak self] token in self?.enroll(code: token) }
         return flow
     }()

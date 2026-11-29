@@ -176,9 +176,15 @@ public struct PairingClient: Sendable {
         return PairingStatusReply(status: status, account: r.account, expiresAt: r.expires_at)
     }
 
-    /// POST /v1/pairings/{id}/confirm: the enroll token, given once.
-    public func confirm(_ ticket: PairingTicket) async throws -> String {
-        let data = try await send(request(ticket, method: "POST", action: "confirm"), expect: [200, 201])
+    /// POST /v1/pairings/{id}/confirm: the enroll token. Asked again with
+    /// the same ticket (and key), as when the answer was lost, the platform
+    /// gives the same token while it is unused and unexpired. With a
+    /// publicKey (base64 Ed25519, the key this Mac will enroll with) the
+    /// token enrolls only that key.
+    public func confirm(_ ticket: PairingTicket, publicKey: String? = nil) async throws -> String {
+        var request = request(ticket, method: "POST", action: "confirm")
+        if let publicKey { request.httpBody = try JSONEncoder().encode(["public_key": publicKey]) }
+        let data = try await send(request, expect: [200, 201])
         struct Reply: Decodable { let enroll_token: String }
         guard let r = try? Self.decoder.decode(Reply.self, from: data), !r.enroll_token.isEmpty else { throw PairingError.badReply }
         return r.enroll_token
@@ -303,11 +309,17 @@ public final class PairingFlow: ObservableObject {
         public var busy: TimeInterval = 30
         /// Failures in a row before the owner is told NVTO cannot be reached.
         public var unreachableAfter = 3
+        /// How long to wait before each retry of a confirmation that got no
+        /// answer; once they are used up, the owner may choose Confirm again.
+        public var confirmRetries: [TimeInterval] = [1, 2, 4, 8]
         public init() {}
     }
 
     private let client: PairingClient
     private let machine: @Sendable () async -> PairingMachine
+    private let deviceKey: @Sendable () async -> String?
+    /// The key this Mac will enroll with, once asked for.
+    private var knownDeviceKey: String??
     private let timing: Timing
     private let now: () -> Date
     private let log: (String) -> Void
@@ -321,11 +333,13 @@ public final class PairingFlow: ObservableObject {
 
     public init(client: PairingClient,
                 machine: @escaping @Sendable () async -> PairingMachine = { await Task.detached { PairingMachine.thisMac() }.value },
+                deviceKey: @escaping @Sendable () async -> String? = { nil },
                 timing: Timing = Timing(),
                 now: @escaping () -> Date = Date.init,
                 log: @escaping (String) -> Void = { NSLog("%@", $0) }) {
         self.client = client
         self.machine = machine
+        self.deviceKey = deviceKey
         self.timing = timing
         self.now = now
         self.log = log
@@ -365,33 +379,66 @@ public final class PairingFlow: ObservableObject {
     }
 
     /// The owner confirmed on this Mac that the account shown is theirs.
+    /// A confirmation that gets no answer (the network, or a reply lost or
+    /// garbled on the way) is asked again a few times: the platform gives
+    /// the same token to a retry, so the owner need not scan again. Only a
+    /// definite refusal starts a new pairing.
     public func confirm() {
         guard case .approved(let ticket, let account) = state, self.ticket?.id == ticket.id else { return }
         state = .confirming(ticket, account: account)
         message = nil
         Task {
-            do {
-                let token = try await client.confirm(ticket)
+            let key: String?
+            if let known = knownDeviceKey { key = known } else {
+                key = await deviceKey()
+                knownDeviceKey = .some(key)
+            }
+            var retries = timing.confirmRetries[...]
+            while true {
                 guard case .confirming(let current, _) = state, current.id == ticket.id else { return }
-                log("NVTO pairing: \(ticket.id) confirmed on this Mac")
-                stop()
-                self.ticket = nil
-                codeChanged = false
-                unreachable = false
-                state = .confirmed
-                onEnrollToken?(token)
-            } catch {
-                guard case .confirming(let current, _) = state, current.id == ticket.id else { return }
-                if case PairingError.unreachable = error {
-                    // The platform may never have heard; Confirm can be tried again.
-                    state = .approved(ticket, account: account)
-                    message = "Can't reach NVTO. Check the connection and choose Confirm again."
+                do {
+                    let token = try await client.confirm(ticket, publicKey: key)
+                    guard case .confirming(let current, _) = state, current.id == ticket.id else { return }
+                    log("NVTO pairing: \(ticket.id) confirmed on this Mac")
+                    stop()
+                    self.ticket = nil
+                    codeChanged = false
+                    unreachable = false
+                    state = .confirmed
+                    onEnrollToken?(token)
+                    return
+                } catch {
+                    guard case .confirming(let current, _) = state, current.id == ticket.id else { return }
+                    if Self.mayRetryConfirm(error) {
+                        if let wait = retries.popFirst() {
+                            log("NVTO pairing: confirming \(ticket.id) got no answer (\(error)); asking again")
+                            try? await Task.sleep(nanoseconds: UInt64(max(wait, 0.001) * 1_000_000_000))
+                            continue
+                        }
+                        // Confirm can be chosen again, and gets the same token.
+                        log("NVTO pairing: confirming \(ticket.id) got no answer: \(error)")
+                        state = .approved(ticket, account: account)
+                        message = "Can't reach NVTO. Check the connection and choose Confirm again."
+                        return
+                    }
+                    log("NVTO pairing: \(ticket.id) could not be confirmed: \(error)")
+                    message = "This Mac was not added: \(error). Here is a new code to try again."
+                    replace(cancelling: nil)
                     return
                 }
-                log("NVTO pairing: \(ticket.id) could not be confirmed: \(error)")
-                message = "This Mac was not added: \(error). Here is a new code to try again."
-                replace(cancelling: nil)
             }
+        }
+    }
+
+    /// Whether a confirmation that failed so may be asked again: it got no
+    /// answer, or one that says nothing about the pairing (a garbled reply,
+    /// or the platform or a proxy in front of it failing). A refusal of the
+    /// pairing (404, 409, any other 4xx) is final.
+    static func mayRetryConfirm(_ error: Error) -> Bool {
+        switch error as? PairingError {
+        case .unreachable, .badReply, .busy, .rateLimited: return true
+        case .refused(let status, _): return status >= 500
+        case .notFound, nil: return false
         }
     }
 
@@ -436,6 +483,9 @@ public final class PairingFlow: ObservableObject {
             try? await client.cancel(old)
             if Task.isCancelled { return 0 }
         }
+        // A confirmation under way owns the pairing, even past its expiry:
+        // a confirmed pairing's token lasts longer than its approval.
+        if case .confirming = state { return timing.poll }
         guard let ticket, now() < ticket.expiresAt else {
             if let ticket {
                 log("NVTO pairing: \(ticket.id) expired; starting a new one")
@@ -444,7 +494,6 @@ public final class PairingFlow: ObservableObject {
             }
             return await begin()
         }
-        if case .confirming = state { return timing.poll }
         do {
             let reply = try await client.status(ticket)
             guard !Task.isCancelled, self.ticket?.id == ticket.id else { return timing.poll }

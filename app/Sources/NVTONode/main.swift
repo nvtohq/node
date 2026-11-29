@@ -693,6 +693,21 @@ final class Updates: NSObject, SPUUpdaterDelegate, ObservableObject {
         }
     }
 
+    /// The newest release in the feed that has not been rolled back from
+    /// (see LaunchGuard); nil leaves the choice to Sparkle, as when no
+    /// release ever failed.
+    nonisolated func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
+        let bad = LaunchGuard.standard.badVersions
+        guard !bad.isEmpty else { return nil }
+        let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let newer = appcast.items.filter { !bad.contains($0.displayVersionString) && Self.older(current, than: $0.displayVersionString) }
+        let best = newer.reduce(nil as SUAppcastItem?) { best, item in
+            guard let best else { return item }
+            return Self.older(best.displayVersionString, than: item.displayVersionString) ? item : best
+        }
+        return best ?? SUAppcastItem.empty()
+    }
+
     nonisolated func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem, untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
         MainActor.assumeIsolated {
             guard shouldWait() else { return false }
@@ -1113,6 +1128,35 @@ enum Watchdog {
 
 let watchdogDisarm = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
     Watchdog.disarm()
+}
+
+// Counted before anything else runs, so that a release that ends the app
+// at once is still seen to (see LaunchGuard). Only the installed app.
+let launchGuard = LaunchGuard.standard
+let launchVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+if Bundle.main.bundlePath.hasPrefix("/Applications/"), !launchVersion.isEmpty {
+    if case .rollBack(let kept) = launchGuard.launch(version: launchVersion) {
+        NSLog("NVTO: NVTO Node %@ did not stay up %d times; going back to %@", launchVersion, LaunchGuard.failures, kept)
+        do {
+            try launchGuard.restore(over: Bundle.main.bundleURL)
+            // Started once this process has gone: opened while it runs,
+            // the app would only be brought forward.
+            let relaunch = Process()
+            relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+            relaunch.arguments = ["-c", "sleep 2; exec /usr/bin/open -g \"$0\"", Bundle.main.bundlePath]
+            try relaunch.run()
+            exit(0)
+        } catch {
+            NSLog("NVTO: could not go back to %@: %@", kept, "\(error)")
+        }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + LaunchGuard.stable) {
+        launchGuard.stayedUp(version: launchVersion)
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + LaunchGuard.keep) {
+        do { try launchGuard.keep(app: Bundle.main.bundleURL, version: launchVersion) }
+        catch { NSLog("NVTO: could not keep this release to go back to: %@", "\(error)") }
+    }
 }
 
 // Stopping the app by signal (a logout, a script) must stop what it

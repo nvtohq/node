@@ -135,7 +135,7 @@ public enum MenuBarMark {
 
     /// The diagonal runs from the top-left corner to the bottom-right (the
     /// context is flipped, y down); "below" is the side with y > x.
-    static func split(_ box: CGRect, solidBelow: Bool, context ctx: CGContext) {
+    public static func split(_ box: CGRect, solidBelow: Bool, context ctx: CGContext) {
         func half(below: Bool) {
             let p = CGMutablePath()
             if below {
@@ -163,7 +163,10 @@ public enum MenuBarMark {
         chip.closeSubpath()
         ctx.addPath(chip)
         ctx.clip()
-        let gap: CGFloat = 1.41421
+        // In units of a sixteenth of the box, so a 16 pt menu bar mark has
+        // 1 pt squares and an app icon the same pattern, larger.
+        let u = box.width / 16
+        let gap: CGFloat = 1.41421 * u
         let clear = CGMutablePath()
         if solidBelow {
             clear.addLines(between: [CGPoint(x: box.minX + gap, y: box.minY), CGPoint(x: box.maxX + gap, y: box.minY), CGPoint(x: box.maxX + gap, y: box.maxY)])
@@ -177,10 +180,10 @@ public enum MenuBarMark {
         while y < box.maxY {
             var x = box.minX
             while x < box.maxX {
-                ctx.fill(CGRect(x: x, y: y, width: 1, height: 1))
-                x += 2
+                ctx.fill(CGRect(x: x, y: y, width: u, height: u))
+                x += 2 * u
             }
-            y += 2
+            y += 2 * u
         }
         ctx.restoreGState()
     }

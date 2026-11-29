@@ -1,4 +1,4 @@
-// Draws an app icon: the white NVTO mark on a tile. Run by
+// Draws an app icon: the white NVTO mark, split as in the menu bar, on a tile. Run by
 // scripts/make-icon.sh together with Sources/*/MenuBarMark.swift (which holds
 // the mark). Arguments: OUTPUT.png TILE [avatar]. TILE is one hex colour, or
 // two ("#2FA8F0,#2E5FE0") for a gradient from top left to bottom right, as on
@@ -43,6 +43,7 @@ if tileColors.count > 1 {
 ctx.restoreGState()
 let markSize = tile.width * (avatar ? 0.42 : 0.56)
 ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-NVTOMark.fill(in: CGRect(x: tile.midX - markSize / 2, y: tile.midY - markSize / 2, width: markSize, height: markSize), context: ctx)
+// Split on its diagonal as in the menu bar (MenuBarMark): the NVTO Node app solid below.
+MenuBarMark.split(CGRect(x: tile.midX - markSize / 2, y: tile.midY - markSize / 2, width: markSize, height: markSize), solidBelow: true, context: ctx)
 
 try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[1]))

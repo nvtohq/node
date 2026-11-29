@@ -400,6 +400,38 @@ final class PairingTests: XCTestCase {
         flow.stop()
     }
 
+    /// Codes that keep expiring with nobody approving stop after three:
+    /// no more requests until the owner asks for a new code.
+    func testCodesStopAfterThreeUnused() async {
+        for n in 1...5 { platform.script["pairing-\(n)"] = ["pending", "expired"] }
+        let flow = flow()
+        flow.start()
+        await until("paused") { flow.state == .paused }
+        XCTAssertFalse(flow.running)
+        let made = platform.created
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(platform.created, made, "a code was asked for while paused")
+        flow.start() // the window shown again does not start it
+        XCTAssertEqual(flow.state, .paused)
+        flow.resume()
+        await until("a new code") { ticket(of: flow) != nil }
+        flow.stop()
+    }
+
+    /// An approval resets the count: a code used is not an unused one.
+    func testAnApprovalResetsTheUnusedCount() async {
+        platform.script["pairing-1"] = ["pending", "expired"]
+        platform.script["pairing-2"] = ["pending", "expired"]
+        platform.script["pairing-3"] = ["approved"]
+        let flow = flow()
+        flow.start()
+        await until("approved") { if case .approved = flow.state { return true } else { return false } }
+        flow.notMe()
+        await until("a new code after Not me") { ticket(of: flow)?.id == "pairing-4" }
+        XCTAssertNotEqual(flow.state, .paused)
+        flow.stop()
+    }
+
     func testACancelledPairingIsReplaced() async {
         platform.script["pairing-1"] = ["cancelled"]
         let flow = flow()

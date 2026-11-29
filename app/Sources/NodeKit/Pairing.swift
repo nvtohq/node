@@ -290,6 +290,9 @@ public final class PairingFlow: ObservableObject {
         case confirmed
         /// The platform will not start a pairing now; it is asked again later.
         case blocked(String)
+        /// No new codes are made: maxUnusedCodes expired in a row with no
+        /// one approving one (nobody is at the window). resume() starts again.
+        case paused
     }
 
     @Published public private(set) var state: State = .idle
@@ -312,6 +315,10 @@ public final class PairingFlow: ObservableObject {
         /// How long to wait before each retry of a confirmation that got no
         /// answer; once they are used up, the owner may choose Confirm again.
         public var confirmRetries: [TimeInterval] = [1, 2, 4, 8]
+        /// Codes that may expire unused in a row before no more are made: a
+        /// Mac left at the setup window would otherwise ask the platform for
+        /// a new code every ten minutes for as long as it runs.
+        public var maxUnusedCodes = 3
         public init() {}
     }
 
@@ -329,6 +336,8 @@ public final class PairingFlow: ObservableObject {
     private var toCancel: PairingTicket?
     private var replacing = false
     private var failures = 0
+    /// Codes that expired in a row with nobody approving one.
+    private var unusedCodes = 0
     private var knownMachine: PairingMachine?
 
     public init(client: PairingClient,
@@ -352,9 +361,34 @@ public final class PairingFlow: ObservableObject {
     /// again does not use up the platform's allowance.
     public func start() {
         guard loop == nil else { return }
+        if case .paused = state { return }
         if case .confirmed = state { state = .idle }
         if case .blocked = state { state = .idle }
         loop = Task { [weak self] in await self?.run() }
+    }
+
+    /// The owner asked for a new code after codes stopped (paused).
+    public func resume() {
+        guard case .paused = state else { return }
+        unusedCodes = 0
+        codeChanged = false
+        state = .idle
+        start()
+    }
+
+    /// A code expired unused: counts towards maxUnusedCodes, and past it
+    /// stops making codes. Returns true when it stopped.
+    private func expiredUnused() -> Bool {
+        unusedCodes += 1
+        guard unusedCodes >= timing.maxUnusedCodes else { return false }
+        log("NVTO pairing: \(unusedCodes) codes expired unused; no new ones until the owner asks")
+        ticket = nil
+        replacing = false
+        codeChanged = false
+        state = .paused
+        loop?.cancel()
+        loop = nil
+        return true
     }
 
     /// Stops following the pairing (the step is no longer shown).
@@ -491,6 +525,7 @@ public final class PairingFlow: ObservableObject {
                 log("NVTO pairing: \(ticket.id) expired; starting a new one")
                 self.ticket = nil
                 replacing = true
+                if expiredUnused() { return timing.poll }
             }
             return await begin()
         }
@@ -505,12 +540,14 @@ public final class PairingFlow: ObservableObject {
             case .pending:
                 state = .waiting(current)
             case .approved:
+                unusedCodes = 0
                 if case .approved = state {} else { log("NVTO pairing: \(ticket.id) approved; asking the owner on this Mac") }
                 state = .approved(current, account: reply.account ?? "an unknown account")
             case .expired, .cancelled, .confirmed:
                 log("NVTO pairing: \(ticket.id) is \(reply.status.rawValue); starting a new one")
                 self.ticket = nil
                 replacing = true
+                if reply.status == .expired, expiredUnused() { return timing.poll }
                 return await begin()
             }
         } catch is CancellationError {

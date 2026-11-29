@@ -913,6 +913,13 @@ struct PairingStep: View {
                 ProgressView("Connecting this Mac to NVTO")
             case .blocked(let why):
                 Text(why).fixedSize(horizontal: false, vertical: true)
+            case .paused:
+                Text("No one used the last three codes, so no new ones are being made. Choose Get a new code when you are ready to scan it.")
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("Get a new code") { flow.resume() }.keyboardShortcut(.defaultAction)
+                }
             }
             if flow.unreachable {
                 Text("Can't reach NVTO. Still trying…").foregroundStyle(.orange)

@@ -883,6 +883,8 @@ struct PairingStep: View {
                 Text(message).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
+        // As wide as the rest of the setup window, not as the longest line.
+        .frame(maxWidth: 520, alignment: .leading)
         .onAppear { flow.start() }
         .onDisappear { flow.stop() }
     }

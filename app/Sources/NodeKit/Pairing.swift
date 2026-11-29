@@ -233,7 +233,7 @@ public struct PairingClient: Sendable {
             }
             let detail = (try? JSONDecoder().decode(Problem.self, from: data))?.error
             let reason = detail?.message ?? detail?.code
-            throw PairingError.refused(status: http.statusCode, reason: reason.map { String($0.prefix(80)) })
+            throw PairingError.refused(status: http.statusCode, reason: reason.map { String($0.prefix(200)) })
         }
     }
 

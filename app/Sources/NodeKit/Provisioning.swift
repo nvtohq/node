@@ -327,15 +327,12 @@ public enum Provisioning {
         sudo -n /usr/bin/install -o root -g wheel -m 600 /dev/null /etc/kcpassword
         printf '%s' "$kc" | /usr/bin/base64 -D | sudo -n /usr/bin/tee /etc/kcpassword >/dev/null
         sudo -n /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser \(user)
-        # The remote desktops kept in the base are installed for a new
-        # renter: a few seconds each. (Started in the background they died
-        # with this session and were never installed.) They are found with
-        # find, not a pattern: the account's shell is zsh, which stops at a
-        # pattern that matches nothing, as when the base has no installers.
-        for pkg in $(/usr/bin/find \(installersDirectory) -maxdepth 1 -name '*.pkg' 2>/dev/null); do
-          if [ -f "$pkg" ]; then sudo -n /usr/sbin/installer -pkg "$pkg" -target / >/dev/null 2>&1 || true; fi
-        done
-        \(quietAgents(user))
+        # The remote desktops kept in the base (installersDirectory) are
+        # left for the renter to install: installed here, each registered a
+        # background item that macOS announced at the account's first login
+        # ("App Background Activity", three of them), and Jump Desktop
+        # Connect opened its setup window at every login. A renter who wants
+        # one opens its installer there.
         echo made
         """
     }
@@ -363,27 +360,6 @@ public enum Provisioning {
             }
         } while Date() < deadline
         NSLog("NVTO: the renter's account did not log itself in; the renter will meet the login window")
-    }
-
-    /// Launch agents of the remote desktops kept in the base that start in
-    /// every login session by themselves: Jump Desktop Connect's opens its
-    /// setup window over the renter's desktop at each login, and UU
-    /// Remote's runs for good. The node's own remote desktop needs neither,
-    /// so they are turned off for the renter's account only (launchctl
-    /// disable, kept by launchd across restarts); the apps' services and
-    /// the apps themselves are untouched, and a renter who opens one gets
-    /// it as before (tried on macOS 27.2). They are turned off in the
-    /// account's user domain: its gui domain, where the agents run, exists
-    /// only once the account is logged in, and refuses until then
-    /// ("Domain does not support specified action", which 0.1.24 met),
-    /// while the gui domain reads the user domain's choice when it starts.
-    static let quietedAgents = ["com.p5sys.jump.connect.agent", "com.netease.uuremote.agent"]
-
-    /// What turns quietedAgents off for an account. Best effort.
-    static func quietAgents(_ user: String) -> String {
-        let uid = "$(/usr/bin/id -u \(user))"
-        return quietedAgents.map { "sudo -n /bin/launchctl disable user/\(uid)/\($0) >/dev/null 2>&1 || true" }
-            .joined(separator: "\n")
     }
 
     /// A password a person can read and type, for the renter's account:

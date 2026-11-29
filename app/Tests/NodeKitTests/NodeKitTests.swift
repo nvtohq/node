@@ -139,13 +139,14 @@ final class ProvisioningTests: XCTestCase {
         for step in ["IFS= read -r p", "IFS= read -r kc", "sysadminctl -addUser renter", "base64 -D",
                      "autoLoginUser renter", "-m 600 /dev/null /Users/renter/.nvto/account-password",
                      "-m 600 /dev/null /etc/kcpassword", "DidSeeCloudSetup -bool true", "LastSeenBuddyBuildVersion -string \"$b\"",
-                     "echo made", "find /Users/Shared/NVTO -maxdepth 1 -name '*.pkg'",
+                     "echo made",
                      "-m 644 /dev/null /Users/renter/.skipbuddy",
-                     "launchctl disable user/$(/usr/bin/id -u renter)/com.p5sys.jump.connect.agent",
-                     "launchctl disable user/$(/usr/bin/id -u renter)/com.netease.uuremote.agent",
                      "com.apple.wallpaper/Store/Index.plist"] {
             XCTAssertTrue(s.contains(step), step)
         }
+        // The remote desktops' installers are left for the renter.
+        XCTAssertFalse(s.contains("installer -pkg"))
+        XCTAssertFalse(s.contains("launchctl disable"))
         // Both lines are read before the early exit, so ssh's input is always taken.
         let read = try XCTUnwrap(s.range(of: "read -r kc")), exits = try XCTUnwrap(s.range(of: "exit 0"))
         XCTAssertTrue(read.lowerBound < exits.lowerBound)

@@ -28,6 +28,15 @@ import (
 const (
 	encodingRaw   int32 = 0
 	encodingTight int32 = 7
+	// encodingCursor is the Cursor pseudo-encoding: the pointer's shape,
+	// which the viewer draws itself. The host's server sends it and does
+	// not draw the pointer into the frame, so without it a viewer shows
+	// none.
+	encodingCursor int32 = -239
+	// encodingVMwareCursor is VMware's cursor pseudo-encoding, which noVNC
+	// prefers: a type byte, a padding byte, then AND and XOR images in the
+	// viewer's pixel format (type 0) or RGBA (type 1).
+	encodingVMwareCursor int32 = 0x574d5664
 	// Tight JPEG quality levels, -32 (0, lowest) to -23 (9, best).
 	encodingQualityLowest int32 = -32
 	encodingQualityBest   int32 = -23
@@ -50,6 +59,12 @@ type desktopSession struct {
 	transcode bool
 	// quality is the JPEG quality, which a later SetEncodings may change.
 	quality atomic.Int32
+	// cursors are the cursor pseudo-encodings the viewer asked for, in
+	// its order, passed on to the server.
+	cursors atomic.Pointer[[]int32]
+	// viewerFormat is the pixel format the viewer last asked for (nil for
+	// none: the server's), which a cursor's pixels are sent in.
+	viewerFormat atomic.Pointer[pixelFormat]
 	// serverOK is set when the server's pixel format can be read as Raw
 	// here (true colour, 16 or 32 bits a pixel); without it, pass through.
 	serverOK atomic.Bool
@@ -102,24 +117,30 @@ func jpegQuality(level int32) int32 {
 
 // viewerEncodings reads what a SetEncodings list asks: whether the viewer
 // knows Tight, and the JPEG quality it wants (defaultQuality for none).
-func viewerEncodings(list []int32) (tight bool, quality int32) {
+func viewerEncodings(list []int32) (tight bool, cursors []int32, quality int32) {
 	quality = defaultQuality
 	for _, e := range list {
 		switch {
 		case e == encodingTight:
 			tight = true
+		case e == encodingCursor || e == encodingVMwareCursor:
+			cursors = append(cursors, e)
 		case e >= encodingQualityLowest && e <= encodingQualityBest:
 			quality = jpegQuality(e - encodingQualityLowest)
 		}
 	}
-	return tight, quality
+	return tight, cursors, quality
 }
 
-// rawEncodings is the SetEncodings sent to the server when transcoding.
-func rawEncodings() []byte {
-	msg := []byte{2, 0, 0, 2}
-	msg = binary.BigEndian.AppendUint32(msg, uint32(encodingRaw))
-	return binary.BigEndian.AppendUint32(msg, uint32(encodingDesktopSize))
+// rawEncodings is the SetEncodings sent to the server when transcoding:
+// Raw, DesktopSize, and the cursor encodings the viewer asked for.
+func rawEncodings(cursors []int32) []byte {
+	list := append([]int32{encodingRaw, encodingDesktopSize}, cursors...)
+	msg := []byte{2, 0, 0, byte(len(list))}
+	for _, e := range list {
+		msg = binary.BigEndian.AppendUint32(msg, uint32(e))
+	}
+	return msg
 }
 
 // pixelFormat is RFB's PIXEL_FORMAT, the server's.
@@ -140,6 +161,52 @@ func readPixelFormat(b []byte) pixelFormat {
 
 func (p pixelFormat) usable() bool {
 	return p.trueColour && (p.bpp == 32 || p.bpp == 16) && p.rMax > 0 && p.gMax > 0 && p.bMax > 0
+}
+
+// rgb reads the pixel at the start of b.
+func (p pixelFormat) rgb(b []byte) (r, g, bl uint8) {
+	var v uint32
+	switch {
+	case p.bpp == 32 && p.bigEndian:
+		v = binary.BigEndian.Uint32(b)
+	case p.bpp == 32:
+		v = binary.LittleEndian.Uint32(b)
+	case p.bigEndian:
+		v = uint32(binary.BigEndian.Uint16(b))
+	default:
+		v = uint32(binary.LittleEndian.Uint16(b))
+	}
+	scale := func(x, max uint32) uint8 { return uint8(x * 255 / max) }
+	return scale(v>>p.rShift&p.rMax, p.rMax), scale(v>>p.gShift&p.gMax, p.gMax), scale(v>>p.bShift&p.bMax, p.bMax)
+}
+
+// put writes a pixel at the start of b.
+func (p pixelFormat) put(b []byte, r, g, bl uint8) {
+	v := uint32(r)*p.rMax/255<<p.rShift | uint32(g)*p.gMax/255<<p.gShift | uint32(bl)*p.bMax/255<<p.bShift
+	switch {
+	case p.bpp == 32 && p.bigEndian:
+		binary.BigEndian.PutUint32(b, v)
+	case p.bpp == 32:
+		binary.LittleEndian.PutUint32(b, v)
+	case p.bigEndian:
+		binary.BigEndian.PutUint16(b, uint16(v))
+	default:
+		binary.LittleEndian.PutUint16(b, uint16(v))
+	}
+}
+
+// convert rewrites n pixels from format p to format to.
+func (p pixelFormat) convert(data []byte, n int, to pixelFormat) []byte {
+	if p == to {
+		return data
+	}
+	from, size := p.bpp/8, to.bpp/8
+	out := make([]byte, n*size)
+	for i := 0; i < n && (i+1)*from <= len(data); i++ {
+		r, g, b := p.rgb(data[i*from:])
+		to.put(out[i*size:], r, g, b)
+	}
+	return out
 }
 
 // image reads w×h pixels of Raw data in this format.
@@ -321,6 +388,48 @@ func transcode(dst io.Writer, r *bufio.Reader, pf pixelFormat, s *desktopSession
 					out = append(append(out, rh[:]...), body...)
 				case encodingDesktopSize:
 					out = append(out, rh[:]...)
+				case encodingCursor:
+					// The shape's pixels, in the server's format, then a
+					// bitmask, a row of whole bytes per row.
+					pixels := make([]byte, w*h*bytesPerPixel)
+					mask := make([]byte, (w+7)/8*h)
+					if _, err := io.ReadFull(r, pixels); err != nil {
+						return err
+					}
+					if _, err := io.ReadFull(r, mask); err != nil {
+						return err
+					}
+					if vf := s.viewerFormat.Load(); vf != nil && vf.usable() {
+						pixels = pf.convert(pixels, w*h, *vf)
+					}
+					out = append(append(append(out, rh[:]...), pixels...), mask...)
+				case encodingVMwareCursor:
+					var kind [2]byte
+					if _, err := io.ReadFull(r, kind[:]); err != nil {
+						return err
+					}
+					out = append(append(out, rh[:]...), kind[:]...)
+					switch kind[0] {
+					case 0: // AND and XOR images in the server's format
+						for range 2 {
+							img := make([]byte, w*h*bytesPerPixel)
+							if _, err := io.ReadFull(r, img); err != nil {
+								return err
+							}
+							if vf := s.viewerFormat.Load(); vf != nil && vf.usable() {
+								img = pf.convert(img, w*h, *vf)
+							}
+							out = append(out, img...)
+						}
+					case 1: // RGBA, whatever the formats
+						img := make([]byte, w*h*4)
+						if _, err := io.ReadFull(r, img); err != nil {
+							return err
+						}
+						out = append(out, img...)
+					default:
+						return fmt.Errorf("unknown VMware cursor type %d", kind[0])
+					}
 				default:
 					return fmt.Errorf("server sent encoding %d, which was not asked for", enc)
 				}

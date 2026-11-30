@@ -123,7 +123,7 @@ func TestTightViewerGetsJPEG(t *testing.T) {
 
 	// The server is asked for Raw and DesktopSize only, and never sees the
 	// viewer's pixel format.
-	if got := next(t, srv); !bytes.Equal(got, rawEncodings()) {
+	if got := next(t, srv); !bytes.Equal(got, rawEncodings(nil)) {
 		t.Fatalf("server asked for % x", got)
 	}
 	if got := next(t, srv); !bytes.Equal(got, request) {
@@ -211,4 +211,78 @@ func tightLength(r io.ByteReader) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// noVNC's pixel format: 32 bits, little-endian, red in the low byte.
+var viewerFormat = []byte{32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0}
+
+func TestTightViewerGetsTheCursor(t *testing.T) {
+	pixel := append([]byte{0, 0, 0, 0}, viewerFormat...)
+	request := []byte{3, 0, 0, 0, 0, 0, 0, 4, 0, 2}
+	r, srv := viewer(t, pixel, encodings(encodingTight, encodingCursor, encodingDesktopSize), request)
+	if got := next(t, srv); !bytes.Equal(got, rawEncodings([]int32{encodingCursor})) {
+		t.Fatalf("server asked for % x, want Raw, DesktopSize and Cursor", got)
+	}
+	next(t, srv)
+	// A 2×1 red pointer in the server's format, both pixels shown.
+	update := []byte{0, 0, 0, 1, 0, 5, 0, 6, 0, 2, 0, 1, 0xff, 0xff, 0xff, 0x11}
+	update = append(update, rawPixels(2, 1, 255, 0, 0)...)
+	update = append(update, 0xc0)
+	srv.conn.Write(update)
+
+	got := make([]byte, 4+12+8+1)
+	if _, err := io.ReadFull(r, got); err != nil {
+		t.Fatal(err)
+	}
+	if enc := int32(binary.BigEndian.Uint32(got[12:])); enc != encodingCursor {
+		t.Fatalf("rectangle encoding %d", enc)
+	}
+	// In the viewer's format: red in the first byte.
+	want := []byte{255, 0, 0, 0, 255, 0, 0, 0, 0xc0}
+	if !bytes.Equal(got[16:], want) {
+		t.Errorf("cursor % x, want % x", got[16:], want)
+	}
+}
+
+func TestPixelConvert(t *testing.T) {
+	from, to := readPixelFormat(serverFormat), readPixelFormat(viewerFormat)
+	src := rawPixels(1, 1, 10, 20, 30)
+	if got := from.convert(src, 1, to); !bytes.Equal(got, []byte{10, 20, 30, 0}) {
+		t.Errorf("converted % x", got)
+	}
+	if got := from.convert(src, 1, from); !bytes.Equal(got, src) {
+		t.Errorf("same format changed: % x", got)
+	}
+}
+
+// vmwareCursor is encodingVMwareCursor as a variable, to convert to the
+// unsigned number it is sent as.
+var vmwareCursor = encodingVMwareCursor
+
+func TestVMwareCursorPassesConverted(t *testing.T) {
+	pixel := append([]byte{0, 0, 0, 0}, viewerFormat...)
+	request := []byte{3, 0, 0, 0, 0, 0, 0, 4, 0, 2}
+	r, srv := viewer(t, pixel, encodings(encodingTight, encodingVMwareCursor, encodingCursor, encodingDesktopSize), request)
+	if got := next(t, srv); !bytes.Equal(got, rawEncodings([]int32{encodingVMwareCursor, encodingCursor})) {
+		t.Fatalf("server asked for % x", got)
+	}
+	next(t, srv)
+	head := []byte{0, 0, 0, 2}
+	vm := binary.BigEndian.AppendUint32([]byte{0, 1, 0, 1, 0, 1, 0, 1}, uint32(vmwareCursor))
+	// Type 0: AND then XOR image, 1×1 each, in the server's format.
+	classic := append(append(append([]byte{}, vm...), 0, 0), append(rawPixels(1, 1, 0, 0, 0), rawPixels(1, 1, 255, 0, 0)...)...)
+	// Type 1: RGBA.
+	alpha := append(append(append([]byte{}, vm...), 1, 0), 1, 2, 3, 4)
+	srv.conn.Write(append(append(head, classic...), alpha...))
+
+	got := make([]byte, 4+(12+2+8)+(12+2+4))
+	if _, err := io.ReadFull(r, got); err != nil {
+		t.Fatal(err)
+	}
+	if want := []byte{0, 0, 0, 0, 255, 0, 0, 0}; !bytes.Equal(got[4+14:4+22], want) {
+		t.Errorf("classic cursor % x, want % x", got[4+14:4+22], want)
+	}
+	if want := []byte{1, 0, 1, 2, 3, 4}; !bytes.Equal(got[4+22+12:], want) {
+		t.Errorf("alpha cursor % x, want % x", got[4+22+12:], want)
+	}
 }

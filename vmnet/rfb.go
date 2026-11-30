@@ -216,6 +216,11 @@ func filterViewerFor(dst io.Writer, src io.Reader, s *desktopSession) error {
 				s.heldPixel = b
 			case !s.transcode:
 				_, err = dst.Write(b)
+			default:
+				// The server keeps its own format; a cursor is sent on in
+				// this one.
+				vf := readPixelFormat(b[4:])
+				s.viewerFormat.Store(&vf)
 			}
 		case 2: // SetEncodings
 			err = setEncodings(dst, r, s)
@@ -317,9 +322,13 @@ func setEncodings(dst io.Writer, r io.Reader, s *desktopSession) error {
 		for i := range asked {
 			asked[i] = int32(binary.BigEndian.Uint32(list[4*i:]))
 		}
-		tight, quality := viewerEncodings(asked)
+		tight, cursors, quality := viewerEncodings(asked)
 		if !s.isDecided() {
 			if tight && s.jpeg && s.serverOK.Load() {
+				if held := s.heldPixel; held != nil {
+					vf := readPixelFormat(held[4:])
+					s.viewerFormat.Store(&vf)
+				}
 				s.heldPixel = nil
 				s.decide(true)
 			} else if err := s.passThrough(dst); err != nil {
@@ -328,7 +337,8 @@ func setEncodings(dst io.Writer, r io.Reader, s *desktopSession) error {
 		}
 		if s.transcode {
 			s.quality.Store(quality)
-			_, err := dst.Write(rawEncodings())
+			s.cursors.Store(&cursors)
+			_, err := dst.Write(rawEncodings(cursors))
 			return err
 		}
 	}

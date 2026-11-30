@@ -97,7 +97,10 @@ func main() {
 		if err != nil {
 			log.Fatalf("-vnc-listen: %v", err)
 		}
-		go serveHostDesktop(ctx, ln, *hostDesktop, desktop)
+		// Connect's viewers (macOS Screen Sharing among them) get the
+		// server's own encodings: JPEG is for the browser, below, until it
+		// is tried with them.
+		go serveHostDesktop(ctx, ln, *hostDesktop, desktop, false)
 	}
 	if *hostDesktop != "" && *guestDesktopPort > 0 {
 		// The machine itself may reach the host's remote desktop, at one
@@ -111,7 +114,7 @@ func main() {
 			log.Fatalf("-guest-desktop-port: %v", err)
 		}
 		desktopGatewayPort = uint16(*guestDesktopPort)
-		go serveHostDesktop(ctx, ln, *hostDesktop, desktop)
+		go serveHostDesktop(ctx, ln, *hostDesktop, desktop, true)
 	}
 	// Standard output carries JSON lines for the app: this one, and one
 	// {"event":"abuse",...} if the network is cut for abuse.

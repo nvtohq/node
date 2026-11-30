@@ -99,7 +99,9 @@ func (g *desktopGate) done(c net.Conn) {
 // serveHostDesktop joins each connection accepted on ln with a new one to
 // target, the host's remote desktop, through filterViewer, until ctx ends.
 // gate, if not nil, keeps viewers out while the network is held.
-func serveHostDesktop(ctx context.Context, ln net.Listener, target string, gate *desktopGate) {
+// With jpeg, a viewer that knows Tight is sent JPEG (tight.go).
+// jpeg lets a viewer that knows Tight be sent JPEG (tight.go).
+func serveHostDesktop(ctx context.Context, ln net.Listener, target string, gate *desktopGate, jpeg bool) {
 	go func() { <-ctx.Done(); ln.Close() }()
 	for {
 		c, err := ln.Accept()
@@ -136,13 +138,19 @@ func serveHostDesktop(ctx context.Context, ln net.Listener, target string, gate 
 				}()
 			}()
 			done := make(chan struct{}, 2)
+			s := newDesktopSession(jpeg)
 			go func() {
-				if err := filterViewer(h, c); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				if err := filterViewerFor(h, c, s); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 					log.Printf("remote desktop: viewer cut off: %v", err)
 				}
 				done <- struct{}{}
 			}()
-			go func() { io.Copy(c, h); done <- struct{}{} }()
+			go func() {
+				if err := serverToViewer(c, h, s); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+					log.Printf("remote desktop: server's half stopped: %v", err)
+				}
+				done <- struct{}{}
+			}()
 			select {
 			case <-done:
 			case <-ctx.Done():
@@ -153,7 +161,17 @@ func serveHostDesktop(ctx context.Context, ln net.Listener, target string, gate 
 
 // filterViewer copies what a viewer sends from src to the server at dst,
 // message by message, adding DesktopSize to each SetEncodings without it.
-func filterViewer(dst io.Writer, src io.Reader) error {
+func filterViewer(dst io.Writer, src io.Reader) error { return filterViewerFor(dst, src, nil) }
+
+// filterViewerFor is filterViewer for a session (nil for none) that may
+// turn the server's Raw into Tight JPEG for the viewer (tight.go): it
+// decides which at the first SetEncodings, holds a SetPixelFormat sent
+// before then, and while transcoding asks the server for Raw only.
+func filterViewerFor(dst io.Writer, src io.Reader, s *desktopSession) error {
+	if s != nil {
+		// A viewer gone before choosing lets the server's half go on.
+		defer s.decide(false)
+	}
 	r := bufio.NewReader(src)
 	pass := func(n int) error {
 		_, err := io.CopyN(dst, r, int64(n))
@@ -184,10 +202,29 @@ func filterViewer(dst io.Writer, src io.Reader) error {
 		}
 		switch kind {
 		case 0: // SetPixelFormat
-			err = passWith(dst, r, kind, 19)
+			if s == nil {
+				err = passWith(dst, r, kind, 19)
+				break
+			}
+			b := make([]byte, 20)
+			b[0] = kind
+			if _, err = io.ReadFull(r, b[1:]); err != nil {
+				return err
+			}
+			switch {
+			case !s.isDecided():
+				s.heldPixel = b
+			case !s.transcode:
+				_, err = dst.Write(b)
+			}
 		case 2: // SetEncodings
-			err = setEncodings(dst, r)
+			err = setEncodings(dst, r, s)
 		case 3: // FramebufferUpdateRequest
+			if s != nil && !s.isDecided() {
+				if err = s.passThrough(dst); err != nil {
+					return err
+				}
+			}
 			err = passWith(dst, r, kind, 9)
 		case 4: // KeyEvent
 			err = passWith(dst, r, kind, 7)
@@ -265,7 +302,7 @@ func passWith(dst io.Writer, r io.Reader, kind byte, n int) error {
 	return err
 }
 
-func setEncodings(dst io.Writer, r io.Reader) error {
+func setEncodings(dst io.Writer, r io.Reader, s *desktopSession) error {
 	var head [3]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return err
@@ -274,6 +311,26 @@ func setEncodings(dst io.Writer, r io.Reader) error {
 	list := make([]byte, 4*n)
 	if _, err := io.ReadFull(r, list); err != nil {
 		return err
+	}
+	if s != nil {
+		asked := make([]int32, n)
+		for i := range asked {
+			asked[i] = int32(binary.BigEndian.Uint32(list[4*i:]))
+		}
+		tight, quality := viewerEncodings(asked)
+		if !s.isDecided() {
+			if tight && s.jpeg && s.serverOK.Load() {
+				s.heldPixel = nil
+				s.decide(true)
+			} else if err := s.passThrough(dst); err != nil {
+				return err
+			}
+		}
+		if s.transcode {
+			s.quality.Store(quality)
+			_, err := dst.Write(rawEncodings())
+			return err
+		}
 	}
 	has := false
 	kept := list[:0]

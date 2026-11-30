@@ -146,7 +146,7 @@ func TestServeHostDesktop(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveHostDesktop(ctx, gateway, host.Addr().String(), nil)
+	go serveHostDesktop(ctx, gateway, host.Addr().String(), nil, false)
 	c, err := net.Dial("tcp", gateway.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -198,7 +198,7 @@ func TestDesktopGateHold(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	gate := &desktopGate{}
-	go serveHostDesktop(ctx, front, host.Addr().String(), gate)
+	go serveHostDesktop(ctx, front, host.Addr().String(), gate, false)
 
 	greet := func() (net.Conn, error) {
 		c, err := net.Dial("tcp", front.Addr().String())
@@ -262,7 +262,7 @@ func TestServerLinger(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveHostDesktop(ctx, front, host.Addr().String(), nil)
+	go serveHostDesktop(ctx, front, host.Addr().String(), nil, false)
 	v, err := net.Dial("tcp", front.Addr().String())
 	if err != nil {
 		t.Fatal(err)

@@ -222,6 +222,13 @@ type overlayKey struct {
 // requested from the platform only the first time. After that the identity
 // in the state directory is reused, together with the settings saved beside
 // it, so restarting a node does not mint another key.
+// savedJoinFailures counts joins with the saved identity that failed in a
+// row; at maxSavedJoinFailures the identity is dropped. A few, so that an
+// overlay outage does not make every node mint a new identity.
+var savedJoinFailures int
+
+const maxSavedJoinFailures = 3
+
 func joinOverlay(ctx context.Context, id identity, priv ed25519.PrivateKey, dir string) (*tsnet.Server, overlayKey, error) {
 	stateDir := filepath.Join(dir, "overlay")
 	settingsPath := filepath.Join(dir, "overlay.json")
@@ -231,6 +238,20 @@ func joinOverlay(ctx context.Context, id identity, priv ed25519.PrivateKey, dir 
 		if entries, _ := os.ReadDir(stateDir); len(entries) > 0 {
 			cfg := overlay.Config{ControlURL: key.ControlURL, Hostname: "n-" + id.NodeID, StateDir: stateDir}
 			srv, err := overlay.Start(ctx, cfg, log.Printf)
+			if err == nil {
+				savedJoinFailures = 0
+			} else if ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				savedJoinFailures++
+				if savedJoinFailures >= maxSavedJoinFailures {
+					// The platform takes a node's device off the network
+					// when it quarantines or removes it; reinstated, the
+					// node must join anew with a fresh key.
+					log.Printf("the saved overlay identity failed %d times; dropping it to join anew", savedJoinFailures)
+					os.RemoveAll(stateDir)
+					os.Remove(settingsPath)
+					savedJoinFailures = 0
+				}
+			}
 			return srv, key, err
 		}
 	}

@@ -20,7 +20,9 @@ import (
 // Many home routers then loop such traffic back inside (NAT loopback):
 // to services the owner forwarded from the internet, like a NAS or a
 // camera, and on some routers to their own admin page. The helper learns
-// that address from the platform and refuses it too.
+// that address from the platform and refuses it too. Until it has, the
+// machine gets nothing beyond its own network (filteredConn.Read): the
+// address cannot be refused before it is known.
 
 // keepHome is how many recent addresses stay refused: a home address can
 // change, and connections opened to the last one should not keep working.
@@ -109,7 +111,8 @@ func watchHome(ctx context.Context, api string, h *homeAddrs) {
 				log.Printf("could not learn the owner's public address: %v", err)
 			}
 			if len(h.list()) == 0 {
-				wait = 15 * time.Second
+				// The machine has no internet until this succeeds.
+				wait = 5 * time.Second
 			} else {
 				wait = 5 * time.Minute
 			}

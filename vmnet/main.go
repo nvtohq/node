@@ -168,6 +168,9 @@ func main() {
 	case <-ctx.Done():
 	}
 	conn.Close()
+	if n := filtered.waitingHome.Load(); n > 0 {
+		log.Printf("held back %d frames until the owner's public address was known", n)
+	}
 	if n := filtered.dropped.Load(); n > 0 {
 		log.Printf("refused %d frames from the machine", n)
 	}

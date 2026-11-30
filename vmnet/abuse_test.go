@@ -508,7 +508,7 @@ func TestAbuseCutIsSticky(t *testing.T) {
 		(&jsonLines{w: &line}).write(e)
 		events <- line.Bytes()
 	})
-	c := &filteredConn{Conn: a, guestNet: mustCIDR(subnet), home: &homeAddrs{}, gateway: gw, abuse: guard}
+	c := &filteredConn{Conn: a, guestNet: mustCIDR(subnet), home: knownHome(), gateway: gw, abuse: guard}
 
 	// Received frames reach the machine before the cut.
 	got := make(chan int, 16)

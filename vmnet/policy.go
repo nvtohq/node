@@ -94,6 +94,17 @@ func allowed(frame []byte, guestNet netip.Prefix, home []netip.Addr) bool {
 	return true
 }
 
+// beyondGuestNet reports whether a frame the machine sends is IPv4 for an
+// address outside its own network (and not a broadcast): traffic for the
+// internet, which may include the owner's public address.
+func beyondGuestNet(frame []byte, guestNet netip.Prefix) bool {
+	if len(frame) < 34 || binary.BigEndian.Uint16(frame[12:14]) != etherIPv4 {
+		return false
+	}
+	dst := netip.AddrFrom4([4]byte(frame[30:34]))
+	return !guestNet.Contains(dst) && dst != netip.AddrFrom4([4]byte{255, 255, 255, 255})
+}
+
 // filteredConn drops the frames the policy refuses before the virtual
 // network sees them. Frames going to the machine are not filtered: they are
 // replies to what it was allowed to send (the abuse watch only looks at
@@ -109,6 +120,9 @@ type filteredConn struct {
 	held     atomic.Bool
 	up, down bucket
 	dropped  atomic.Uint64
+	// Frames held back because the owner's public address was not known
+	// yet.
+	waitingHome atomic.Uint64
 	// Frames dropped (out) or made to wait (in) by the bandwidth limits.
 	limitedUp, limitedDown atomic.Uint64
 	// abuse watches for scanning and floods (abuse.go); once it trips,
@@ -152,7 +166,15 @@ func (c *filteredConn) Read(b []byte) (int, error) {
 		if c.cut() {
 			continue
 		}
-		if !allowed(b[:n], c.guestNet, c.home.list()) {
+		home := c.home.list()
+		// Until the owner's public address is known it cannot be refused,
+		// so nothing goes beyond the machine's own network (its gateway and
+		// DNS still answer). The first lookup normally takes a moment.
+		if len(home) == 0 && beyondGuestNet(b[:n], c.guestNet) {
+			c.waitingHome.Add(1)
+			continue
+		}
+		if !allowed(b[:n], c.guestNet, home) {
 			c.dropped.Add(1)
 			continue
 		}

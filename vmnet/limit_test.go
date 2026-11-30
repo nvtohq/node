@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
@@ -169,7 +170,7 @@ func TestHeldConnDropsEverything(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	c := &filteredConn{Conn: a, guestNet: mustCIDR(subnet), home: &homeAddrs{}, gateway: netip.MustParseAddr(gatewayIP)}
+	c := &filteredConn{Conn: a, guestNet: mustCIDR(subnet), home: knownHome(), gateway: netip.MustParseAddr(gatewayIP)}
 	c.held.Store(true)
 	// Nothing reaches the machine while held: the write is swallowed, so a
 	// reader on the other end never sees it.
@@ -242,5 +243,60 @@ func TestPaceWaitsBrieflyThenDrops(t *testing.T) {
 	// A dropped frame takes nothing: once time passes there is room again.
 	if _, ok := b.pace(1500, now.Add(time.Second), upQueue); !ok {
 		t.Error("no room a second later")
+	}
+}
+
+// knownHome is an owner's public address already learnt, one no test sends
+// to, for tests of traffic to the internet.
+func knownHome() *homeAddrs {
+	h := &homeAddrs{}
+	h.add(netip.MustParseAddr("192.0.2.250"))
+	return h
+}
+
+func TestNothingLeavesBeforeTheHomeAddressIsKnown(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	home := &homeAddrs{}
+	c := &filteredConn{Conn: a, guestNet: mustCIDR(subnet), home: home, gateway: netip.MustParseAddr(gatewayIP)}
+	frames := make(chan []byte, 4)
+	go func() {
+		for {
+			buf := make([]byte, 2048)
+			n, err := c.Read(buf)
+			if err != nil {
+				return
+			}
+			frames <- buf[:n]
+		}
+	}()
+	public := packet(guestIP, 50000, "93.184.215.14", 443, protoTCP, 200)
+	dns := packet(guestIP, 50001, gatewayIP, 53, protoUDP, 60)
+	// Unknown: the internet waits, the machine's own network does not.
+	b.Write(public)
+	b.Write(dns)
+	select {
+	case f := <-frames:
+		if !bytes.Equal(f, dns) {
+			t.Fatal("a frame for the internet got out before the owner's address was known")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the gateway was not reachable")
+	}
+	if c.waitingHome.Load() != 1 {
+		t.Errorf("held back %d frames, want 1", c.waitingHome.Load())
+	}
+	// Known: the internet is open, and the owner's address refused.
+	home.add(netip.MustParseAddr("198.51.100.9"))
+	b.Write(packet(guestIP, 50002, "198.51.100.9", 443, protoTCP, 200))
+	b.Write(public)
+	select {
+	case f := <-frames:
+		if !bytes.Equal(f, public) {
+			t.Fatal("the owner's public address got through")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the internet did not open once the owner's address was known")
 	}
 }

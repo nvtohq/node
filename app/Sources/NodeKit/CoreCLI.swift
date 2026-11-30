@@ -1,6 +1,6 @@
 import Foundation
 
-/// Runs the Go core's one-shot commands (status, key, enroll, abuse, stop-lease)
+/// Runs the Go core's one-shot commands (status, key, enroll, abuse, stop-lease, unpair)
 /// for the app.
 public struct CoreCLI: Sendable {
     public let binary: URL
@@ -22,6 +22,8 @@ public struct CoreCLI: Sendable {
         public var leaseNotCurrent: Bool { status == 3 }
         /// abuse and stop-lease: the platform refused, for good.
         public var refused: Bool { status == 4 }
+        /// unpair: the node has a lease in force.
+        public var nodeLeased: Bool { status == 5 }
         /// The last line the core wrote, which is its verdict.
         public var message: String {
             // The core lists unmet requirements on standard output, one per
@@ -42,7 +44,7 @@ public struct CoreCLI: Sendable {
         let p = Process()
         p.executableURL = binary
         var args = arguments
-        if let dir = stateDirectory, let command = arguments.first, ["status", "key", "enroll", "run", "abuse", "stop-lease"].contains(command) {
+        if let dir = stateDirectory, let command = arguments.first, ["status", "key", "enroll", "run", "abuse", "stop-lease", "unpair"].contains(command) {
             args += ["-dir", dir.path]
         }
         p.arguments = args
@@ -64,6 +66,13 @@ public struct CoreCLI: Sendable {
     /// platform answers.
     public func reportAbuse(lease: String, reason: String, detail: String) -> Result {
         run(["abuse", "-lease", lease, "-reason", reason, "-detail", detail])
+    }
+
+    /// Unpairs this Mac: the platform retires the node, then the core
+    /// forgets the enrollment, so that the Mac can be paired again. Asked
+    /// once; refused while a lease is in force (nodeLeased).
+    public func unpair() -> Result {
+        run(["unpair"])
     }
 
     /// The owner's emergency stop of lease. Asked once.

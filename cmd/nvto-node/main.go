@@ -122,6 +122,8 @@ func main() {
 		err = cmdAbuse(os.Args[2:])
 	case "stop-lease":
 		err = cmdStopLease(os.Args[2:])
+	case "unpair":
+		err = cmdUnpair(os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
@@ -134,7 +136,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: nvto-node <check|key|enroll|run|status|service|abuse|stop-lease|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: nvto-node <check|key|enroll|run|status|service|abuse|stop-lease|unpair|version> [flags]")
 	os.Exit(2)
 }
 
@@ -451,6 +453,8 @@ func cmdRun(args []string) error {
 	// The last update request passed on to the app, and when.
 	var lastUpdate string
 	var lastUpdateAt time.Time
+	// Set when the platform said this node was retired.
+	gone := false
 	probe := func() {
 		if !probing.CompareAndSwap(false, true) {
 			return
@@ -501,6 +505,18 @@ func cmdRun(args []string) error {
 				return
 			}
 			log.Printf("heartbeat failed: %v", err)
+			// Removed from the owner's account: this enrollment is spent.
+			// Forget it so the app can pair the Mac again, and stop.
+			if retired(err) {
+				log.Printf("this Mac was removed from its owner's account; forgetting its enrollment")
+				if ferr := forget(*dir); ferr != nil {
+					log.Printf("could not forget the enrollment: %v", ferr)
+				}
+				emit(event{Event: "retired", Node: id.NodeID})
+				gone = true
+				cancel()
+				return
+			}
 			// If the platform answered, even with an error, it is the
 			// platform that is in trouble: keep serving the lease we know
 			// about, whose end time is enforced locally, so its outage
@@ -610,6 +626,9 @@ func cmdRun(args []string) error {
 			state.enforceExpiry()
 		case <-ctx.Done():
 			log.Printf("stopping")
+			if gone {
+				return &exitError{exitRetired, errors.New("this Mac was removed from its owner's account; pair it again to use it")}
+			}
 			return nil
 		case <-hb.C:
 			heartbeat()

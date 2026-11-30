@@ -66,6 +66,8 @@ public final class CoreSupervisor: @unchecked Sendable {
     private var process: Process?
     private var wanted = false
     private var restartDelay: TimeInterval = 2
+    /// The core's exit status when the platform retired the node.
+    public static let exitRetired: Int32 = 6
 
     public init(options: Options) {
         self.options = options
@@ -125,6 +127,9 @@ public final class CoreSupervisor: @unchecked Sendable {
         process = nil
         onRunning?(false)
         onLog?("the node core exited with status \(finished.terminationStatus)")
+        // 6: the node was retired and the core forgot its enrollment.
+        // Started again it would only fail; the app pairs the Mac again.
+        if finished.terminationStatus == Self.exitRetired { wanted = false }
         // A core that ran for a while starts again quickly; one that keeps
         // dying is retried less and less often.
         scheduleRestart()

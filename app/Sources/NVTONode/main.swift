@@ -60,6 +60,12 @@ final class NodeModel: ObservableObject {
     /// comes, hosting is evidently on again).
     @Published var hostingOff = false
     @Published var pausedUntil: Date?
+    /// Why the Mac is back at pairing, when it was paired before (unpaired
+    /// here, or removed in the dashboard).
+    @Published var pairNotice: String?
+    /// Bumped to have the setup window open by itself.
+    @Published var setupRequest = 0
+    @Published var unpairing = false
     private var reporter: AbuseReporter?
 
     /// The model of this launch, for the launch check (LaunchGuard) at the
@@ -254,6 +260,7 @@ final class NodeModel: ObservableObject {
                 if result.succeeded {
                     // Enrolled: a pairing still on offer is not needed.
                     self.pairing.abandon()
+                    self.pairNotice = nil
                     self.advance()
                 } else {
                     self.note = result.message
@@ -528,6 +535,11 @@ final class NodeModel: ObservableObject {
             MachineController.setBandwidth(upMbps: event.upMbps ?? 0, downMbps: event.downMbps ?? 0, store: store)
         case "update_required":
             if let min = event.minVersion { updates.required(min, urgent: event.urgent ?? false) }
+        case "retired":
+            // Removed in the dashboard: the core has forgotten the
+            // enrollment and stopped.
+            NSLog("NVTO: this node was removed from its owner's account; back to pairing")
+            Task { await returnToPairing("This Mac was removed from its NVTO account. Pair it again, with the same account or another, to host with it.") }
         case "lease_state":
             guard coreRunning, leaseSupervisor?.receive(event) == true else { return }
             let previous = lease
@@ -541,6 +553,61 @@ final class NodeModel: ObservableObject {
             if let lease, lease != previous { hostingOff = false; pausedUntil = nil }
         default: break
         }
+    }
+
+    /// Unpairs this Mac, between leases: before selling or giving it away,
+    /// or to pair it with another account.
+    func unpair() {
+        guard lease == nil, phase == .running, !unpairing, let binary = Self.coreBinary() else { return }
+        let alert = NSAlert()
+        alert.messageText = "Unpair this Mac?"
+        alert.informativeText = "This Mac is removed from your NVTO account and takes no more orders. What it has earned stays in your account. The renters' machine is kept, so pairing this Mac again, with your account or another, needs no new download. Do this before you sell or give away the Mac."
+        alert.addButton(withTitle: "Unpair")
+        alert.addButton(withTitle: "Cancel")
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        unpairing = true
+        let cli = CoreCLI(binary: binary, stateDirectory: stateDirectory)
+        Task.detached {
+            let result = cli.unpair()
+            await MainActor.run {
+                self.unpairing = false
+                if result.succeeded {
+                    NSLog("NVTO: the owner unpaired this Mac")
+                    Task { await self.returnToPairing("This Mac was unpaired. Pair it with any NVTO account to host with it again.") }
+                    return
+                }
+                let failed = NSAlert()
+                failed.messageText = "This Mac was not unpaired"
+                failed.informativeText = result.nodeLeased
+                    ? "A lease is in force. Unpair once it has ended."
+                    : "\(result.message). Nothing was changed; try again, or remove the node in the hosting dashboard."
+                failed.runModal()
+            }
+        }
+    }
+
+    /// The Mac's enrollment is gone: stop serving, erase the renters'
+    /// current machine (the base is kept), and offer pairing again.
+    private func returnToPairing(_ why: String) async {
+        guard phase != .enroll else { return }
+        await stop()
+        try? FileManager.default.removeItem(at: store.current.directory)
+        if let awake {
+            ProcessInfo.processInfo.endActivity(awake)
+            self.awake = nil
+        }
+        nodeStatus = "unknown"
+        gate = "off"
+        lease = nil
+        leaseEnds = nil
+        hostingOff = false
+        pausedUntil = nil
+        abuse = nil
+        note = ""
+        pairNotice = why
+        phase = .enroll
+        setupRequest += 1
     }
 
     /// Opens the emergency stop for the lease now running.
@@ -806,6 +873,9 @@ struct SetupView: View {
                 ProgressView(model.phase == .finishing ? "Preparing the machine" : "Checking this Mac")
             case .enroll, .enrolling:
                 Text("Connect this Mac").font(.title2).bold()
+                if let notice = model.pairNotice {
+                    Text(notice).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 if useCode {
                     Text("Open the hosting dashboard at app.nvto.com, choose Add a node, and paste the code it gives you. The code works once.")
                     TextField("Enroll code", text: $code).textFieldStyle(.roundedBorder).disabled(model.phase == .enrolling)
@@ -1033,6 +1103,7 @@ struct MenuContent: View {
         }
         if model.phase == .running && model.lease == nil {
             Button("Rebuild the renters' machine…") { model.rebuildMachine() }
+            Button(model.unpairing ? "Unpairing…" : "Unpair this Mac…") { model.unpair() }.disabled(model.unpairing)
         }
         Button("Open the hosting dashboard") { NSWorkspace.shared.open(URL(string: "https://app.nvto.com/hosting")!) }
         if let version = updates.required {
@@ -1143,6 +1214,10 @@ struct Launcher: View {
                     openWindow(id: "setup")
                     NSApplication.shared.activate(ignoringOtherApps: true)
                 }
+            }
+            .onChange(of: model.setupRequest) {
+                openWindow(id: "setup")
+                NSApplication.shared.activate(ignoringOtherApps: true)
             }
     }
 }

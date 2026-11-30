@@ -15,11 +15,17 @@ final class PairingStub: URLProtocol {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handler: Handler = { _ in (500, nil) }
     nonisolated(unsafe) private static var seen: [Seen] = []
+    /// Which test's sessions are served. A flow an earlier test stopped can
+    /// still have a request on its way; it is refused, not served by (and
+    /// counted in) the next test's platform.
+    nonisolated(unsafe) private static var generation = 0
+    private static let generationHeader = "X-Stub-Generation"
 
     static func serve(_ handler: @escaping Handler) {
         lock.lock(); defer { lock.unlock() }
         self.handler = handler
         seen = []
+        generation += 1
     }
 
     static var requests: [Seen] {
@@ -30,6 +36,9 @@ final class PairingStub: URLProtocol {
     static func session() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PairingStub.self]
+        lock.lock()
+        config.httpAdditionalHeaders = [generationHeader: String(generation)]
+        lock.unlock()
         return URLSession(configuration: config)
     }
 
@@ -51,9 +60,14 @@ final class PairingStub: URLProtocol {
         let seen = Seen(method: request.httpMethod ?? "GET", path: request.url?.path ?? "",
                         secret: request.value(forHTTPHeaderField: "X-Pairing-Secret"), body: body)
         Self.lock.lock()
-        Self.seen.append(seen)
+        let current = request.value(forHTTPHeaderField: Self.generationHeader) == String(Self.generation)
+        if current { Self.seen.append(seen) }
         let handler = Self.handler
         Self.lock.unlock()
+        guard current else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
         let (status, json) = handler(seen)
         if status < 0 {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))

@@ -7,12 +7,12 @@
   <channel>
     <title>NVTO Node</title>
     <item>
-      <title>0.1.37</title>
-      <pubDate>Mon, 30 Nov 2026 01:08:38 +0000</pubDate>
-      <sparkle:version>144</sparkle:version>
-      <sparkle:shortVersionString>0.1.37</sparkle:shortVersionString>
+      <title>0.1.38</title>
+      <pubDate>Mon, 30 Nov 2026 02:44:30 +0000</pubDate>
+      <sparkle:version>147</sparkle:version>
+      <sparkle:shortVersionString>0.1.38</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/nvtohq/node/releases/download/v0.1.37/NVTO-Node-v0.1.37.dmg" type="application/octet-stream" sparkle:edSignature="+tNmkOWMUmWtRvZEHcohIRMmCBNDtKgi0QhLDPvpNxI+LqNamIGTeVqCGdsjGKSyLezfkib6jZ4l9CSuBxbaDw==" length="17545334" />
+      <enclosure url="https://github.com/nvtohq/node/releases/download/v0.1.38/NVTO-Node-v0.1.38.dmg" type="application/octet-stream" sparkle:edSignature="3V5/NdymEaRSYNwgr1eYQyGOC3NIQxtK61PsuuEZL2gQP9Wa//ER1MkSzjRdXRpXRMcyTPNaK+q7H5RVGtkPDg==" length="17547005" />
     </item>
   </channel>
 </rss>

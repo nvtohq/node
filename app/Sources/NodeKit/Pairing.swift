@@ -325,7 +325,10 @@ public final class PairingFlow: ObservableObject {
     private let client: PairingClient
     private let machine: @Sendable () async -> PairingMachine
     private let deviceKey: @Sendable () async -> String?
-    /// The key this Mac will enroll with, once asked for.
+    /// The key this Mac will enroll with, once asked for. Enrolling uses it
+    /// up (the core keeps it as the node's key), so it is forgotten when the
+    /// pairing is abandoned or an enrollment fails: a later pairing, after
+    /// the Mac is unpaired, asks the core for its new one.
     private var knownDeviceKey: String??
     private let timing: Timing
     private let now: () -> Date
@@ -391,6 +394,12 @@ public final class PairingFlow: ObservableObject {
         return true
     }
 
+    /// Asks the core again for the key to enroll with at the next
+    /// confirmation.
+    public func forgetDeviceKey() {
+        knownDeviceKey = nil
+    }
+
     /// Stops following the pairing (the step is no longer shown).
     public func stop() {
         loop?.cancel()
@@ -401,6 +410,7 @@ public final class PairingFlow: ObservableObject {
     /// needs one.
     public func abandon() {
         stop()
+        forgetDeviceKey()
         if let ticket {
             let client = client
             Task { try? await client.cancel(ticket) }

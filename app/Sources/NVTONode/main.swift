@@ -263,6 +263,8 @@ final class NodeModel: ObservableObject {
                     self.pairNotice = nil
                     self.advance()
                 } else {
+                    // The next pairing names the key the core has now.
+                    self.pairing.forgetDeviceKey()
                     self.note = result.message
                     self.phase = .enroll
                 }
@@ -592,6 +594,7 @@ final class NodeModel: ObservableObject {
     private func returnToPairing(_ why: String) async {
         guard phase != .enroll else { return }
         await stop()
+        pairing.abandon()
         try? FileManager.default.removeItem(at: store.current.directory)
         if let awake {
             ProcessInfo.processInfo.endActivity(awake)

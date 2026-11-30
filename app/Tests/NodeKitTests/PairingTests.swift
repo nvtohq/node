@@ -381,6 +381,31 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(platform.confirmKeys, [key, key])
     }
 
+    func testAPairingAfterEnrollingAsksForTheNewKey() async {
+        // Unpaired after enrolling: the core made a new key, which the next
+        // confirmation must name, not the one the first enrollment used.
+        platform.script["pairing-1"] = ["approved"]
+        platform.script["pairing-2"] = ["approved"]
+        let keys = KeySource()
+        var timing = PairingFlow.Timing()
+        timing.poll = 0.01
+        let machine = machine
+        let flow = PairingFlow(client: client, machine: { machine }, deviceKey: { await keys.next() }, timing: timing, log: { _ in })
+        var tokens: [String] = []
+        flow.onEnrollToken = { tokens.append($0) }
+        flow.start()
+        await until("approval") { isApproved(flow) }
+        flow.confirm()
+        await until("the token") { tokens.count == 1 }
+        flow.abandon()
+        flow.start()
+        await until("the second approval") { isApproved(flow) }
+        flow.confirm()
+        await until("the second token") { tokens.count == 2 }
+        XCTAssertEqual(platform.confirmKeys, ["key-1", "key-2"])
+        flow.stop()
+    }
+
     func testMayRetryConfirm() {
         for error: PairingError in [.unreachable("timed out"), .badReply, .busy, .refused(status: 502, reason: nil)] {
             XCTAssertTrue(PairingFlow.mayRetryConfirm(error), "\(error)")
@@ -552,5 +577,13 @@ final class PairingTests: XCTestCase {
                 XCTAssertFalse(line.contains(secret), "\(line) gives away a secret")
             }
         }
+    }
+}
+
+private actor KeySource {
+    private var n = 0
+    func next() -> String? {
+        n += 1
+        return "key-\(n)"
     }
 }

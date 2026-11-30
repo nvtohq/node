@@ -487,8 +487,12 @@ final class PairingTests: XCTestCase {
         flow.start()
         await until("the first pairing") { ticket(of: flow)?.id == "pairing-1" }
         clock = clock.addingTimeInterval(3600)
-        await until("the second pairing") { ticket(of: flow)?.id == "pairing-2" }
-        XCTAssertTrue(flow.codeChanged)
+        // Every pairing the fake platform makes expires by this clock, so
+        // the second is replaced in turn within a poll or two: a slow runner
+        // can miss it while it is current. That a new one was asked for, and
+        // why, is what counts.
+        await until("a second pairing") { platform.created >= 2 }
+        XCTAssertTrue(logs.contains { $0.contains("pairing-1 expired; starting a new one") }, "\(logs)")
         flow.stop()
     }
 

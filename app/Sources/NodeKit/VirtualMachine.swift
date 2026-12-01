@@ -199,7 +199,19 @@ public enum VMConfiguration {
         config.cpuCount = resources.cpuCount
         config.memorySize = resources.memoryBytes
 
-        let attachment = try VZDiskImageStorageDeviceAttachment(url: bundle.disk, readOnly: false)
+        // A renter's machine (the one with a guest network) is a copy that
+        // is erased when the lease ends, so its disk trades the last
+        // seconds of writes on a power cut for speed: the host's cache
+        // holds the writes, and a flush the guest asks for is an fsync,
+        // not a full flush through the drive's cache. Builds and package
+        // installs write many small files and are much slower with every
+        // flush made full. The guest's file system stays consistent across
+        // a crash of the app; only a power cut can lose what was not yet
+        // flushed. The base machine, which every lease starts from, keeps
+        // the safe default.
+        let attachment = guestNetwork == nil
+            ? try VZDiskImageStorageDeviceAttachment(url: bundle.disk, readOnly: false)
+            : try VZDiskImageStorageDeviceAttachment(url: bundle.disk, readOnly: false, cachingMode: .cached, synchronizationMode: .fsync)
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
 
         // With a guest network every frame passes through the helper and

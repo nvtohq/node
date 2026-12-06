@@ -181,9 +181,10 @@ func TestDNSBurstsPass(t *testing.T) {
 
 func TestSYNTo1000Hosts(t *testing.T) {
 	g := newTestGuard(t, abuseLimits{})
-	// A scan of port 22 on 1000 hosts over 10 s; none answers.
+	// A scan of port 80 on 1000 hosts over 10 s; none answers. (Port 22
+	// would be cut sooner, at its 51st host: TestProbedHostsAreCut.)
 	for i := range 1000 {
-		g.send(tcpFrame(guestIP, uint16(10000+i), host(i), 22, tcpSYN))
+		g.send(tcpFrame(guestIP, uint16(10000+i), host(i), 80, tcpSYN))
 		g.advance(10 * time.Millisecond)
 	}
 	if g.droppedFlows.Load() == 0 {
@@ -614,6 +615,7 @@ func TestTablesStayBounded(t *testing.T) {
 	g := newTestGuard(t, abuseLimits{
 		NewFlowsPerSec: 1e9, NewFlowsBurst: 1e9, UDPPerSec: 1e9, UDPBurst: 1e9, UDPAllPerSec: 1e9, UDPAllBurst: 1e9,
 		DistinctIPs: -1, PortsPerIP: -1, UnansweredTargets: -1, SustainedSec: -1,
+		UnansweredTargetsLong: -1, ProbedHostsLong: -1,
 	})
 	for i := range 200_000 {
 		g.send(udpFrame(guestIP, 40000, host(i), uint16(i), 60))
@@ -625,6 +627,9 @@ func TestTablesStayBounded(t *testing.T) {
 	g.mu.Unlock()
 	if ips > maxIPs || pairs > maxPairs || ports > maxPairs || pending > maxPending || failed > maxTargets {
 		t.Errorf("tables grew: %d hosts, %d flows, %d port counts, %d attempts", ips, pairs, ports, pending)
+	}
+	if len(g.failedLong)+len(g.probed) != 0 {
+		t.Errorf("long counts kept with their checks off: %d %d", len(g.failedLong), len(g.probed))
 	}
 	if g.isTripped() {
 		t.Error("tripped with every pattern off")
@@ -731,6 +736,82 @@ func TestConfiguredWindows(t *testing.T) {
 	}
 	g.advance(6 * time.Second)
 	g.wantTripped(reasonHalfOpen)
+}
+
+// --- Slow patterns, over the long window.
+
+// A scan paced at 100 targets a minute stays under every one-minute count,
+// and is cut within the hour.
+func TestSlowScanIsCut(t *testing.T) {
+	g := newTestGuard(t, abuseLimits{})
+	i := 0
+	for ; i < 100*60 && !g.isTripped(); i++ {
+		g.send(tcpFrame(guestIP, uint16(1024+i%60000), host(i), 80, tcpSYN))
+		g.advance(600 * time.Millisecond)
+	}
+	g.wantTripped(reasonHalfOpen)
+	if !strings.Contains(g.events[0].Detail, "60 min") {
+		t.Errorf("detail %q", g.events[0].Detail)
+	}
+	if min := float64(i) / 100; min < 10 || min > 15 {
+		t.Errorf("cut after %.1f minutes", min)
+	}
+}
+
+// Password guessing that goes from host to host over SSH, each attempt
+// answered and slow, is cut on the 51st host.
+func TestProbedHostsAreCut(t *testing.T) {
+	g := newTestGuard(t, abuseLimits{})
+	for i := range 60 {
+		dst, sport := host(i), uint16(40000+i)
+		g.send(tcpFrame(guestIP, sport, dst, 22, tcpSYN))
+		g.receive(tcpFrame(dst, 22, guestIP, sport, tcpSYN|tcpACK))
+		if g.isTripped() {
+			if i != 50 {
+				t.Errorf("cut at host %d", i+1)
+			}
+			break
+		}
+		g.advance(time.Minute)
+	}
+	g.wantTripped(reasonFanOut)
+}
+
+// A developer's day: GitHub over SSH, their own few servers and a
+// database, again and again for hours.
+func TestFewProbedHostsPass(t *testing.T) {
+	g := newTestGuard(t, abuseLimits{})
+	ports := []uint16{22, 22, 22, 5432, 3306, 6379}
+	i := 0
+	for range 3 * 60 {
+		for h := range 12 {
+			dst, port, sport := host(h), ports[h%len(ports)], uint16(1024+i%60000)
+			i++
+			g.send(tcpFrame(guestIP, sport, dst, port, tcpSYN))
+			g.receive(tcpFrame(dst, port, guestIP, sport, tcpSYN|tcpACK))
+		}
+		g.advance(time.Minute)
+	}
+	g.wantClean()
+}
+
+// What fell out of the long window no longer counts.
+func TestLongWindowForgets(t *testing.T) {
+	g := newTestGuard(t, abuseLimits{LongWindowSec: 600})
+	for i := range 40 {
+		g.send(tcpFrame(guestIP, uint16(1024+i), host(i), 22, tcpSYN))
+	}
+	g.advance(11 * time.Minute)
+	for i := range 40 {
+		g.send(tcpFrame(guestIP, uint16(2048+i), host(100+i), 22, tcpSYN))
+	}
+	g.advance(time.Minute)
+	if g.isTripped() {
+		t.Fatalf("40 and 40 in separate windows cut: %+v", g.events)
+	}
+	if e := (abuseLimits{LongWindowSec: 1, ProbedHostsLong: 1 << 30}).effective(); e.LongWindowSec != 600 || e.ProbedHostsLong >= maxProbedHosts {
+		t.Errorf("long limits %+v", e)
+	}
 }
 
 func TestParseIgnoresOtherFrames(t *testing.T) {

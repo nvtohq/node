@@ -31,7 +31,8 @@ import (
 // Hard: a pattern that normal work does not make (many hosts or many ports
 // of one host contacted in a minute, connection attempts unanswered at
 // many distinct hosts and ports, a rate exceeded without pause for a
-// minute) cuts the
+// minute; slower, over an hour, many unanswered targets or many hosts tried
+// on the ports password guessing uses) cuts the
 // machine's network both ways and reports it, once, as a JSON line on
 // standard output. The cut is sticky: see filteredConn.leaseHold.
 //
@@ -74,6 +75,14 @@ type abuseLimits struct {
 	SYNTimeoutSec float64 `json:"syn_timeout_sec,omitempty"`
 	// A UDP destination that sent something back this recently is answered.
 	AnsweredSec float64 `json:"answered_sec,omitempty"`
+	// Patterns counted over the last long_window_sec, for what goes slowly
+	// enough to stay under the counts above: distinct targets whose
+	// connection attempts were refused or went unanswered, and distinct
+	// hosts whose remote login, file sharing or database ports were tried
+	// (probedPorts).
+	UnansweredTargetsLong int     `json:"unanswered_targets_long,omitempty"`
+	ProbedHostsLong       int     `json:"probed_hosts_long,omitempty"`
+	LongWindowSec         float64 `json:"long_window_sec,omitempty"`
 }
 
 // The defaults, and why.
@@ -130,6 +139,25 @@ type abuseLimits struct {
 // a soft limit never cuts, however large. A minute without pause over the
 // new-flow rate is a load test or a flood, and both use the owner's address
 // against someone else's server; a minute over the UDP rates is a flood.
+//
+// The counts above each look at one minute, so a scan paced under them
+// (fewer than 150 unanswered targets a minute) passes every one of them
+// and still reaches 200,000 targets a day. Two counts look at the last hour
+// instead.
+//
+// Unanswered targets, 1000 distinct an hour. What fails in normal life
+// fails at the same places again and again, as above; an hour of a flaky
+// line or of several outages still fails at the few dozen hosts the
+// machine was using. A scan paced at 100 targets a minute passes 1000
+// within about ten minutes.
+//
+// Hosts tried on probed ports, 50 an hour. Password guessing and the
+// worms that spread by it go from host to host on a few ports: SSH,
+// Telnet, FTP, SMB, RDP, VNC and the databases left open to the internet.
+// A person or a build reaches a handful of such hosts (GitHub over SSH,
+// their own servers, a managed database); 50 distinct ones in an hour is
+// a sweep. Tools that drive a fleet over SSH (Ansible and the like) reach
+// as many hosts as the fleet has; the owner's app can raise the count.
 var defaultAbuse = abuseLimits{
 	NewFlowsPerSec:    60,
 	NewFlowsBurst:     200,
@@ -145,17 +173,31 @@ var defaultAbuse = abuseLimits{
 	WindowSec:         60,
 	SYNTimeoutSec:     35,
 	AnsweredSec:       10,
+
+	UnansweredTargetsLong: 1000,
+	ProbedHostsLong:       50,
+	LongWindowSec:         3600,
 }
 
 const (
 	// Table sizes. A full table is far past the thresholds (that many hosts
 	// or flows in a minute, or attempts in flight), so evicting an entry
 	// to make room loses nothing that matters.
-	maxIPs     = 8192
-	maxPairs   = 16384
-	maxPending = 4096
-	maxTargets = 4096
+	maxIPs         = 8192
+	maxPairs       = 16384
+	maxPending     = 4096
+	maxTargets     = 4096
+	maxLongTargets = 8192
+	maxProbedHosts = 4096
 )
+
+// probedPorts are the TCP ports that password guessing and worms go from
+// host to host on: FTP, SSH, Telnet, NetBIOS and SMB, RDP, VNC, and
+// databases (MS SQL, MySQL, PostgreSQL, Redis, MongoDB).
+var probedPorts = map[uint16]bool{
+	21: true, 22: true, 23: true, 139: true, 445: true, 3389: true, 5900: true,
+	1433: true, 3306: true, 5432: true, 6379: true, 27017: true,
+}
 
 // effective returns the limits with defaults filled in. Disabled checks
 // (negative) come back as 0. Thresholds are kept below the table sizes, so
@@ -203,6 +245,10 @@ func (l abuseLimits) effective() abuseLimits {
 		WindowSec:         pickD(l.WindowSec, d.WindowSec, 5, 600),
 		SYNTimeoutSec:     pickD(l.SYNTimeoutSec, d.SYNTimeoutSec, 5, 300),
 		AnsweredSec:       pickD(l.AnsweredSec, d.AnsweredSec, 1, 300),
+
+		UnansweredTargetsLong: pickI(l.UnansweredTargetsLong, d.UnansweredTargetsLong, maxLongTargets/2),
+		ProbedHostsLong:       pickI(l.ProbedHostsLong, d.ProbedHostsLong, maxProbedHosts/2),
+		LongWindowSec:         pickD(l.LongWindowSec, d.LongWindowSec, 600, 86400),
 	}
 }
 
@@ -318,11 +364,15 @@ type abuseGuard struct {
 	portsOf  map[uint32]int // host -> its entries in pairs
 	pending  map[synKey]int64
 	failed   map[pairKey]int64 // target -> last unanswered attempt at it
+	// The same over the long window, and host -> last attempt at one of
+	// its probedPorts.
+	failedLong map[pairKey]int64
+	probed     map[uint32]int64
 	// The durations of cfg, in nanoseconds.
-	window, synTimeout, answeredFor, breachGap int64
-	flowRun                                    streak
-	udpRun                                     streak
-	lastSweep                                  int64
+	window, synTimeout, answeredFor, breachGap, longWindow int64
+	flowRun                                                streak
+	udpRun                                                 streak
+	lastSweep                                              int64
 }
 
 func newAbuseGuard(gateway [4]byte, report func(abuseEvent)) *abuseGuard {
@@ -335,6 +385,9 @@ func newAbuseGuard(gateway [4]byte, report func(abuseEvent)) *abuseGuard {
 		portsOf: map[uint32]int{},
 		pending: map[synKey]int64{},
 		failed:  map[pairKey]int64{},
+
+		failedLong: map[pairKey]int64{},
+		probed:     map[uint32]int64{},
 	}
 	g.set(abuseLimits{})
 	return g
@@ -348,6 +401,7 @@ func (g *abuseGuard) set(l abuseLimits) {
 	g.cfg = e
 	sec := func(v float64) int64 { return int64(v * float64(time.Second)) }
 	g.window, g.synTimeout, g.answeredFor, g.breachGap = sec(e.WindowSec), sec(e.SYNTimeoutSec), sec(e.AnsweredSec), sec(e.BreachGapSec)
+	g.longWindow = sec(e.LongWindowSec)
 	g.newFlows.set(e.NewFlowsPerSec, e.NewFlowsBurst)
 	g.udpQuiet.set(e.UDPPerSec, e.UDPBurst)
 	g.udpAll.set(e.UDPAllPerSec, e.UDPAllBurst)
@@ -465,6 +519,9 @@ func (g *abuseGuard) out(frame []byte, now time.Time) bool {
 
 func (g *abuseGuard) syn(p packet4, now int64) bool {
 	g.contact(p.dst, p.dport, protoTCP, now)
+	if probedPorts[p.dport] {
+		g.probe(p.dst, p.dport, now)
+	}
 	if g.tripped.Load() {
 		return false
 	}
@@ -581,25 +638,44 @@ func (g *abuseGuard) forget(k pairKey) {
 	}
 }
 
-// unanswered records that an attempt at k's target was refused or not
-// answered; only distinct targets count.
-func (g *abuseGuard) unanswered(k synKey, now int64, why string) {
-	n := g.cfg.UnansweredTargets
+// probe records an attempt at one of ip's probedPorts; only distinct hosts
+// count.
+func (g *abuseGuard) probe(ip uint32, port uint16, now int64) {
+	n := g.cfg.ProbedHostsLong
 	if n <= 0 {
 		return
 	}
+	if mark(g.probed, ip, now, maxProbedHosts) > n {
+		g.trip(reasonFanOut, fmt.Sprintf("connection attempts at remote login, file sharing or database ports of more than %d hosts in %s (last %s:%d)", n, minutes(g.cfg.LongWindowSec), ipString(ip), port))
+	}
+}
+
+// unanswered records that an attempt at k's target was refused or not
+// answered; only distinct targets count.
+func (g *abuseGuard) unanswered(k synKey, now int64, why string) {
 	t := pairKey{k.ip, k.port, protoTCP}
-	if _, ok := g.failed[t]; !ok && len(g.failed) >= maxTargets {
-		for old := range g.failed {
-			delete(g.failed, old)
+	if n := g.cfg.UnansweredTargets; n > 0 && mark(g.failed, t, now, maxTargets) > n {
+		g.trip(reasonHalfOpen, fmt.Sprintf("connection attempts to more than %d hosts and ports unanswered in %.0f s (last %s %s:%d)", n, g.cfg.WindowSec, why, ipString(k.ip), k.port))
+	}
+	if n := g.cfg.UnansweredTargetsLong; n > 0 && mark(g.failedLong, t, now, maxLongTargets) > n {
+		g.trip(reasonHalfOpen, fmt.Sprintf("connection attempts to more than %d hosts and ports unanswered in %s (last %s %s:%d)", n, minutes(g.cfg.LongWindowSec), why, ipString(k.ip), k.port))
+	}
+}
+
+// mark sets m[k] to now, making room in a full table first, and returns
+// the table's size.
+func mark[K comparable](m map[K]int64, k K, now int64, size int) int {
+	if _, ok := m[k]; !ok && len(m) >= size {
+		for old := range m {
+			delete(m, old)
 			break
 		}
 	}
-	g.failed[t] = now
-	if len(g.failed) > n {
-		g.trip(reasonHalfOpen, fmt.Sprintf("connection attempts to more than %d hosts and ports unanswered in %.0f s (last %s %s:%d)", n, g.cfg.WindowSec, why, ipString(k.ip), k.port))
-	}
+	m[k] = now
+	return len(m)
 }
+
+func minutes(sec float64) string { return fmt.Sprintf("%.0f min", sec/60) }
 
 func (g *abuseGuard) breach(s *streak, reason, format string, limit float64, now int64) {
 	lasted, began := s.hit(now, g.breachGap)
@@ -645,6 +721,16 @@ func (g *abuseGuard) sweep(now int64) {
 	for k, t := range g.failed {
 		if now-t > g.window {
 			delete(g.failed, k)
+		}
+	}
+	for k, t := range g.failedLong {
+		if now-t > g.longWindow {
+			delete(g.failedLong, k)
+		}
+	}
+	for ip, t := range g.probed {
+		if now-t > g.longWindow {
+			delete(g.probed, ip)
 		}
 	}
 	for k, t := range g.pending {

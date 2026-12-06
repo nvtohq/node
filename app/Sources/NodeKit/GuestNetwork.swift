@@ -23,9 +23,10 @@ public final class GuestNetwork: @unchecked Sendable {
     /// that port on the machine's gateway to the same server, for the guest
     /// itself (a desktop carried inside the renter's SSH). Only the machine
     /// is on that network; nothing on the host or the owner's network can
-    /// reach it.
+    /// reach it. The helper writes how much BitTorrent it dropped to stats,
+    /// which the core reads on every heartbeat.
     public init(helper: URL, macAddress: String, sshPort: UInt16, vncPort: UInt16, hostDesktopPort: UInt16? = nil,
-                guestDesktopPort: UInt16? = nil, limits: URL) throws {
+                guestDesktopPort: UInt16? = nil, limits: URL, stats: URL) throws {
         self.sshPort = sshPort
         self.vncPort = vncPort
         var fds: [Int32] = [0, 0]
@@ -40,7 +41,7 @@ public final class GuestNetwork: @unchecked Sendable {
         machineEnd = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
         let helperEnd = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
         process.executableURL = helper
-        process.arguments = ["-mac", macAddress, "-ssh-listen", "127.0.0.1:\(sshPort)", "-vnc-listen", "127.0.0.1:\(vncPort)", "-limits", limits.path]
+        process.arguments = ["-mac", macAddress, "-ssh-listen", "127.0.0.1:\(sshPort)", "-vnc-listen", "127.0.0.1:\(vncPort)", "-limits", limits.path, "-stats", stats.path]
         if let hostDesktopPort {
             process.arguments! += ["-host-desktop", "127.0.0.1:\(hostDesktopPort)"]
             if let guestDesktopPort { process.arguments! += ["-guest-desktop-port", String(guestDesktopPort)] }

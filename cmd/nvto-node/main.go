@@ -336,6 +336,7 @@ func cmdRun(args []string) error {
 	machineMemory := fs.Int("machine-memory-gb", 0, "memory of that machine")
 	machineDisk := fs.Int("machine-disk-gb", 0, "disk of that machine")
 	events := fs.Bool("events", false, "write state changes to standard output as JSON lines, for a program that supervises nvto-node")
+	machineStats := fs.String("machine-stats", "", "stats file the machine's network helper writes (BitTorrent it dropped), passed on with each heartbeat")
 	fs.Parse(args)
 	emit := eventWriter(*events)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -470,6 +471,7 @@ func cmdRun(args []string) error {
 		log.Printf("speed probe: %s", summary)
 	}
 
+	var statsWarned atomic.Bool
 	heartbeat := func() {
 		var res heartbeatResponse
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -489,17 +491,25 @@ func cmdRun(args []string) error {
 		case suspended:
 			gate = "suspended"
 		}
-		req := map[string]any{
-			"overlay_addr": myAddr,
-			"status": map[string]any{
-				"node_version":   version,
-				"uptime_seconds": int64(time.Since(started).Seconds()),
-				"load1":          hostinfo.Load1(),
-				"disk_free_gb":   hostinfo.Collect().DiskFreeGB,
-				"sessions":       sessions,
-				"gate":           gate,
-			},
+		status := map[string]any{
+			"node_version":   version,
+			"uptime_seconds": int64(time.Since(started).Seconds()),
+			"load1":          hostinfo.Load1(),
+			"disk_free_gb":   hostinfo.Collect().DiskFreeGB,
+			"sessions":       sessions,
+			"gate":           gate,
 		}
+		// What the machine's network dropped as BitTorrent, by day, for the
+		// platform to warn or stop a renter who keeps trying. Never a reason
+		// to miss a heartbeat; a bad file is said once in the log.
+		if torrent, err := machineTorrent(*machineStats); err != nil {
+			if !statsWarned.Swap(true) {
+				log.Printf("machine stats ignored: %v", err)
+			}
+		} else if torrent != nil {
+			status["torrent"] = torrent
+		}
+		req := map[string]any{"overlay_addr": myAddr, "status": status}
 		if err := call(cctx, id.API, priv, "POST", "/v1/nodes/"+id.NodeID+"/heartbeat", req, &res); err != nil {
 			if ctx.Err() != nil {
 				return

@@ -441,7 +441,8 @@ final class NodeModel: ObservableObject {
             stateDirectory: stateDirectory,
             sshTarget: "127.0.0.1:\(MachineController.sshPort)",
             vncTarget: "127.0.0.1:\(MachineController.vncPort)",
-            machine: machines?.machineSize))
+            machine: machines?.machineSize,
+            machineStats: MachineController.networkStatsFile(store)))
         let generation = UUID()
         coreGeneration = generation
         // Preserve callback delivery order: unstructured MainActor tasks

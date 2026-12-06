@@ -46,13 +46,18 @@ public final class CoreSupervisor: @unchecked Sendable {
         /// The machine each lease is given, for the node to tell the
         /// platform; nil if leases are not given a machine of their own.
         public var machine: MachineSize?
+        /// The stats file the machine's network helper writes, which the
+        /// core passes on with its heartbeats; nil for none.
+        public var machineStats: URL?
 
-        public init(binary: URL, stateDirectory: URL? = nil, sshTarget: String = "127.0.0.1:22", vncTarget: String = "127.0.0.1:5900", machine: MachineSize? = nil) {
+        public init(binary: URL, stateDirectory: URL? = nil, sshTarget: String = "127.0.0.1:22", vncTarget: String = "127.0.0.1:5900", machine: MachineSize? = nil,
+                    machineStats: URL? = nil) {
             self.binary = binary
             self.stateDirectory = stateDirectory
             self.sshTarget = sshTarget
             self.vncTarget = vncTarget
             self.machine = machine
+            self.machineStats = machineStats
         }
     }
 
@@ -98,6 +103,7 @@ public final class CoreSupervisor: @unchecked Sendable {
         if let m = options.machine {
             args += ["-machine-cpus", String(m.cpuCount), "-machine-memory-gb", String(m.memoryGB), "-machine-disk-gb", String(m.diskGB)]
         }
+        if let stats = options.machineStats { args += ["-machine-stats", stats.path] }
         p.arguments = args
         let out = Pipe(), err = Pipe()
         p.standardOutput = out

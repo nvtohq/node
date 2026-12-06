@@ -38,12 +38,14 @@ func main() {
 	// this, SIGUSR1 would end the helper, which also leaves no network.
 	holds := make(chan os.Signal, 8)
 	signal.Notify(holds, syscall.SIGUSR1, syscall.SIGUSR2)
+	started := time.Now()
 	mac := flag.String("mac", "", "the machine's MAC address")
 	sshListen := flag.String("ssh-listen", "127.0.0.1:22022", "host address forwarded to the machine's SSH")
 	vncListen := flag.String("vnc-listen", "127.0.0.1:25900", "host address forwarded to the machine's remote desktop")
 	hostDesktop := flag.String("host-desktop", "", "the host's own VNC server for the machine; -vnc-listen then leads there instead of to the machine's")
 	guestDesktopPort := flag.Int("guest-desktop-port", 0, "port on the gateway where the machine reaches -host-desktop; 0 for none")
 	limitsFile := flag.String("limits", "", "file with the machine's bandwidth limits, written by the app")
+	statsPath := flag.String("stats", "", "file this helper writes the machine's BitTorrent counts by day to, for the node core (stats.go); empty for none")
 	api := flag.String("api", "https://app.nvto.com", "platform API, asked for the owner's public address")
 	flag.Parse()
 	hw, err := net.ParseMAC(*mac)
@@ -160,6 +162,25 @@ func main() {
 	if *limitsFile != "" {
 		go watchLimits(ctx, *limitsFile, &filtered.up, &filtered.down, guard)
 	}
+	// Stopped and flushed one last time after the machine's network is.
+	statsStop, statsDone := make(chan struct{}), make(chan struct{})
+	if *statsPath != "" {
+		// The counts are this helper's own: a file left by the machine's
+		// previous helper (an earlier lease, perhaps) would otherwise go on
+		// being reported until this one dropped something.
+		if err := os.Remove(*statsPath); err != nil && !os.IsNotExist(err) {
+			log.Printf("stats file: %v", err)
+		}
+		stats := newStatsFile(*statsPath, started)
+		ticker := time.NewTicker(statsEvery)
+		go func() {
+			defer close(statsDone)
+			defer ticker.Stop()
+			writeStats(stats, &filtered.torrent, ticker.C, statsStop)
+		}()
+	} else {
+		close(statsDone)
+	}
 	done := make(chan error, 1)
 	go func() { done <- vn.AcceptVfkit(ctx, filtered) }()
 	select {
@@ -171,6 +192,8 @@ func main() {
 	case <-ctx.Done():
 	}
 	conn.Close()
+	close(statsStop)
+	<-statsDone
 	if n := filtered.waitingHome.Load(); n > 0 {
 		log.Printf("held back %d frames until the owner's public address was known", n)
 	}

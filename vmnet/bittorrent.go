@@ -14,9 +14,12 @@ import (
 // complaint: rights holders join swarms, note the addresses in them and
 // write to the provider, who writes to the owner. A rented machine shares
 // the owner's address, so what it can be recognised doing in a swarm is
-// dropped here, quietly: the machine is not cut off and nothing is reported,
-// and the helper's log keeps how many frames of each kind were dropped, so
-// that an owner who gets a complaint can tell whether a machine tried.
+// dropped here, quietly: the machine is not cut off. The helper's log keeps
+// how many frames of each kind were dropped, so that an owner who gets a
+// complaint can tell whether a machine tried; and how many were dropped on
+// each day goes to the platform, through the stats file (stats.go) that the
+// node's heartbeat reads, so that it can warn a renter who keeps trying and
+// stop one who will not.
 //
 // Recognised, from what the machine sends:
 //
@@ -34,7 +37,7 @@ import (
 // which policy.go refuses already.
 //
 // Frames are only matched against these patterns; nothing of their content
-// is kept or logged, nor where they were going.
+// is kept, logged or reported, nor where they were going: only how many.
 
 const (
 	torrentHandshake = "handshake"
@@ -126,20 +129,44 @@ func isKRPC(p []byte) bool {
 
 // torrentLog counts the BitTorrent frames dropped, and logs the first of
 // each kind in every ten minutes, so that a client retrying all day does
-// not fill the log.
+// not fill the log. It also counts them by UTC day, all kinds together, for
+// the stats file (stats.go): only the last torrentDaysKept days, which is
+// what the platform looks at, so that a helper running for weeks does not
+// grow.
 type torrentLog struct {
 	mu     sync.Mutex
 	counts map[string]uint64
 	logged map[string]time.Time
+	byDay  map[string]uint64
+	// version goes up with every frame counted, so that the stats writer
+	// can tell whether anything changed since it last wrote; 0 is nothing
+	// dropped yet.
+	version uint64
 }
+
+const torrentDaysKept = 3
 
 func (l *torrentLog) note(kind string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.counts == nil {
-		l.counts, l.logged = map[string]uint64{}, map[string]time.Time{}
+		l.counts, l.logged, l.byDay = map[string]uint64{}, map[string]time.Time{}, map[string]uint64{}
 	}
 	l.counts[kind]++
+	l.version++
+	l.byDay[now.UTC().Format(time.DateOnly)]++
+	// The keys sort as dates; past the limit, which happens only when a
+	// new day begins, the oldest goes. (A clock set back to a day already
+	// gone adds that day and loses it again here.)
+	for len(l.byDay) > torrentDaysKept {
+		oldest := ""
+		for d := range l.byDay {
+			if oldest == "" || d < oldest {
+				oldest = d
+			}
+		}
+		delete(l.byDay, oldest)
+	}
 	if now.Sub(l.logged[kind]) >= 10*time.Minute {
 		l.logged[kind] = now
 		log.Printf("BitTorrent: dropping %s traffic from the machine (%d frames so far)", kind, l.counts[kind])
@@ -154,4 +181,15 @@ func (l *torrentLog) total() map[string]uint64 {
 		out[k] = v
 	}
 	return out
+}
+
+// days returns a copy of the counts by day, and the version they are at.
+func (l *torrentLog) days() (map[string]uint64, uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[string]uint64, len(l.byDay))
+	for k, v := range l.byDay {
+		out[k] = v
+	}
+	return out, l.version
 }

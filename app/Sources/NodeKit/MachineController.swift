@@ -162,7 +162,8 @@ public final class MachineController: LeaseMachine {
             // it leads to the guest's own Screen Sharing.
             let desktop = try Self.hostDesktop(for: bundle)
             let network = try GuestNetwork(helper: helper, macAddress: mac, sshPort: Self.sshPort, vncPort: Self.vncPort,
-                                           hostDesktopPort: desktop?.port, guestDesktopPort: Self.guestDesktopPort, limits: Self.bandwidthFile(store))
+                                           hostDesktopPort: desktop?.port, guestDesktopPort: Self.guestDesktopPort, limits: Self.bandwidthFile(store),
+                                           stats: Self.networkStatsFile(store))
             network.onExit = onNetworkExit
             return try VMRunner(bundle: bundle, resources: resources, network: network, desktop: desktop)
         }
@@ -355,6 +356,11 @@ public final class MachineController: LeaseMachine {
     /// A file rather than the controller's state, so that limits that come
     /// before any machine is made still apply to it.
     public static func bandwidthFile(_ store: VMStore) -> URL { store.root.appendingPathComponent("bandwidth.json") }
+
+    /// Where the machine's network helper writes how much BitTorrent it
+    /// dropped each day, and where the core reads it for its heartbeat:
+    /// the platform warns renters who keep trying.
+    public static func networkStatsFile(_ store: VMStore) -> URL { store.root.appendingPathComponent("network-stats.json") }
 
     /// Limits the machine's internet traffic, in megabits per second each
     /// way; 0 is no limit. The platform sets them from the measured line.

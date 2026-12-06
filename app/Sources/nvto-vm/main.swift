@@ -120,7 +120,8 @@ func main() async {
             if !CommandLine.arguments.contains("--nat"), let helper = GuestNetwork.helper() {
                 let mac = try String(contentsOf: store.current.macAddress, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
                 network = try GuestNetwork(helper: helper, macAddress: mac, sshPort: MachineController.sshPort, vncPort: MachineController.vncPort,
-                                           hostDesktopPort: desktop?.port, guestDesktopPort: MachineController.guestDesktopPort, limits: MachineController.bandwidthFile(store))
+                                           hostDesktopPort: desktop?.port, guestDesktopPort: MachineController.guestDesktopPort, limits: MachineController.bandwidthFile(store),
+                                           stats: MachineController.networkStatsFile(store))
             }
             let runner = try VMRunner(bundle: store.current, resources: resources, network: network, desktop: desktop)
             runner.onStop = { error in

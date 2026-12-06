@@ -180,6 +180,9 @@ func main() {
 	if u, d := filtered.limitedUp.Load(), filtered.limitedDown.Load(); u+d > 0 {
 		log.Printf("bandwidth limits: dropped %d frames out, paced %d in", u, d)
 	}
+	if t := filtered.torrent.total(); len(t) > 0 {
+		log.Printf("BitTorrent: dropped %d handshake, %d DHT, %d tracker frames", t[torrentHandshake], t[torrentDHT], t[torrentTracker])
+	}
 	if f, u := guard.droppedFlows.Load(), guard.droppedUDP.Load(); f+u > 0 {
 		log.Printf("abuse limits: dropped %d new connections or flows, %d UDP packets", f, u)
 	}

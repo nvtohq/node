@@ -129,6 +129,8 @@ type filteredConn struct {
 	// every frame is dropped both ways, as when held, for good. Nil is no
 	// watch.
 	abuse *abuseGuard
+	// BitTorrent frames dropped (bittorrent.go).
+	torrent torrentLog
 }
 
 // cut reports whether every frame is dropped: the lease is not confirmed,
@@ -176,6 +178,12 @@ func (c *filteredConn) Read(b []byte) (int, error) {
 		}
 		if !allowed(b[:n], c.guestNet, home) {
 			c.dropped.Add(1)
+			continue
+		}
+		// Before the abuse watch: a swarm reaches many hosts, and a dropped
+		// frame should not also count against the machine there.
+		if kind := bitTorrent(b[:n]); kind != "" {
+			c.torrent.note(kind, time.Now())
 			continue
 		}
 		if !c.abuse.out(b[:n], time.Now()) {

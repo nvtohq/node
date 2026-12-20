@@ -51,7 +51,7 @@ node in service in the [quick start](https://nvto.com/docs/owners/quickstart).
   is open, and the node's version. It measures uplink and downlink against an edge location when the platform asks.
 - **Network.** It joins an encrypted WireGuard-based overlay. No port is opened on your router.
 - **Gate.** It forwards SSH (22) and remote desktop (5900) only for a connection that presents a lease token signed by
-  the platform. Tokens last 10 minutes, and access ends when the lease does.
+  the platform. Tokens last 30 minutes, and access ends when the lease does.
 - **Ending a lease at once.** If the renter's machine scans or floods others from your address, its network is cut
   and the platform is told, which ends the lease. You can also stop a lease yourself from the menu ("Stop this lease
   now…"): the renter gets the period's rent back, you are paid nothing for it, and hosting is switched off until you

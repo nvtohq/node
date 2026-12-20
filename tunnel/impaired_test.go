@@ -31,6 +31,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nvtohq/node/overlay"
+
 	"tailscale.com/envknob"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/netns"
@@ -429,7 +431,8 @@ func TestImpaired(t *testing.T) {
 }
 
 // tuneNode applies netstack settings under trial on top of tsnet's own,
-// before the node makes any connection: TUNE_CC (reno or cubic),
+// before the node makes any connection: TUNE_CC (reno or cubic; the
+// overlay's default otherwise),
 // TUNE_RACK (on or off), TUNE_RCVBUF and TUNE_SNDBUF (MiB) and
 // TUNE_MINRTO. With none set the test node runs exactly as nvto-node and
 // Connect do.
@@ -443,10 +446,14 @@ func tuneNode(t *testing.T, s *tsnet.Server) {
 			t.Fatalf("%s: %v", what, err)
 		}
 	}
+	cc := overlay.CongestionControl()
 	if v := os.Getenv("TUNE_CC"); v != "" {
-		cc := tcpip.CongestionControlOption(v)
-		set("congestion control", &cc)
+		cc = v
 	}
+	if err := overlay.SetCongestionControl(s, cc); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s: TCP congestion control %s", s.Hostname, cc)
 	switch os.Getenv("TUNE_RACK") {
 	case "on":
 		r := tcpip.TCPRACKLossDetection

@@ -13,9 +13,17 @@ import (
 	"time"
 )
 
-// TTL is deliberately short: Connect refreshes tokens while a lease is
-// active, so a leaked token is useful for minutes at most.
-const TTL = 10 * time.Minute
+// TTL is how long the platform makes a lease token last, and never past
+// the lease's end. Connect refreshes tokens while a lease is active, so a
+// leaked token is useful for half an hour at most; long enough that a
+// platform outage of a few minutes does not stop a renter opening new
+// connections.
+const TTL = 30 * time.Minute
+
+// MaxTTL is the longest a lease token may live, exp - iat, for a node to
+// accept it. It is above TTL so that a node and the platform can be
+// updated in either order when TTL changes.
+const MaxTTL = time.Hour
 
 const prefix = "NVTO-LEASE-V1."
 
@@ -50,6 +58,9 @@ var (
 	// ErrScope: a test token presented for a lease service, or a lease
 	// token for the test service.
 	ErrScope = errors.New("leasetoken: token is not of the kind this service takes")
+	// ErrLifetime: a lease token that lives longer than MaxTTL, or ends
+	// before it was issued.
+	ErrLifetime = errors.New("leasetoken: token lives longer than a lease token may")
 )
 
 var enc = base64.RawURLEncoding
@@ -73,6 +84,10 @@ func Verify(pub ed25519.PublicKey, token, nodeID, service string, now time.Time)
 	c, err := verify(pub, token, nodeID, service, now)
 	if err == nil && (c.Scope == ScopeTest) != (service == ServiceTest) {
 		return c, ErrScope
+	}
+	if err == nil && c.Scope != ScopeTest &&
+		(c.ExpiresAt <= c.IssuedAt || c.ExpiresAt-c.IssuedAt > int64(MaxTTL/time.Second)) {
+		return c, ErrLifetime
 	}
 	return c, err
 }

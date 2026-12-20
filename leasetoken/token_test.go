@@ -54,6 +54,37 @@ func TestIssueVerify(t *testing.T) {
 	}
 }
 
+func TestLeaseTokenLifetime(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	now := time.Unix(1_800_000_000, 0)
+	issue := func(iat, exp time.Time) string {
+		c := Claims{LeaseID: "lease-1", NodeID: "node-1", Services: []string{ServiceSSH}, ExpiresAt: exp.Unix()}
+		if !iat.IsZero() {
+			c.IssuedAt = iat.Unix()
+		}
+		return mustIssue(t, priv, c)
+	}
+	cases := []struct {
+		name string
+		tok  string
+		want error
+	}{
+		{"TTL", issue(now, now.Add(TTL)), nil},
+		{"MaxTTL", issue(now, now.Add(MaxTTL)), nil},
+		{"longer than MaxTTL", issue(now, now.Add(MaxTTL+time.Second)), ErrLifetime},
+		{"no issue time", issue(time.Time{}, now.Add(TTL)), ErrLifetime},
+		{"ends before issued", issue(now.Add(time.Minute), now.Add(30*time.Second)), ErrLifetime},
+	}
+	for _, c := range cases {
+		if _, err := Verify(pub, c.tok, "node-1", ServiceSSH, now); !errors.Is(err, c.want) {
+			t.Errorf("%s: got %v, want %v", c.name, err, c.want)
+		}
+	}
+	if MaxTTL <= TTL {
+		t.Errorf("MaxTTL %v must exceed TTL %v, so node and platform can change TTL in either order", MaxTTL, TTL)
+	}
+}
+
 func mustIssue(t *testing.T, priv ed25519.PrivateKey, c Claims) string {
 	t.Helper()
 	tok, err := Issue(priv, c)

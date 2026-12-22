@@ -2,6 +2,8 @@
 package hostinfo
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"regexp"
@@ -94,4 +96,35 @@ func Load1() float64 {
 		return 0
 	}
 	return v
+}
+
+// Machine identifies the Mac this runs on without revealing it: a hash of its
+// hardware UUID (IOPlatformUUID), the same across reinstalls and pairings,
+// so that pairing the same Mac again replaces its old enrollment. "" where
+// it cannot be read.
+func Machine() string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	return machineHash(platformUUID(output("ioreg", "-rd1", "-c", "IOPlatformExpertDevice")))
+}
+
+// platformUUIDPattern finds the UUID in ioreg's description of the platform:
+// a line such as `"IOPlatformUUID" = "0A1B2C3D-..."`.
+var platformUUIDPattern = regexp.MustCompile(`"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]{36})"`)
+
+func platformUUID(ioreg string) string {
+	m := platformUUIDPattern.FindStringSubmatch(ioreg)
+	if m == nil {
+		return ""
+	}
+	return strings.ToUpper(m[1])
+}
+
+func machineHash(uuid string) string {
+	if uuid == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte("nvto-machine-v1\x00" + uuid))
+	return hex.EncodeToString(h[:])
 }

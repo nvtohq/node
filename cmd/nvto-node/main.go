@@ -277,6 +277,11 @@ func cmdEnroll(args []string) error {
 		"node_version": version,
 		"host":         specs,
 	}
+	// Which Mac this is, so that pairing it again replaces its old
+	// enrollment instead of leaving it behind, offline.
+	if m := hostinfo.Machine(); m != "" {
+		req["machine"] = m
+	}
 	var res struct {
 		NodeID string `json:"node_id"`
 		Status string `json:"status"`
@@ -365,12 +370,16 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	machine := hostinfo.Machine()
 	report := func() {
 		req := struct {
 			NodeVersion     string             `json:"node_version"`
 			AcceptingLeases bool               `json:"accepting_leases"`
 			Host            hostspec.HostSpecs `json:"host"`
-		}{version, !*paused, hostinfo.Collect()}
+			// Machine also tells the platform which Mac a node enrolled
+			// before it was sent at enrollment runs on.
+			Machine string `json:"machine,omitempty"`
+		}{version, !*paused, hostinfo.Collect(), machine}
 		// The market describes what a renter gets, so a node that gives
 		// each lease its own machine says how large that machine is.
 		if *machineCPU > 0 && *machineMemory > 0 && *machineDisk > 0 {

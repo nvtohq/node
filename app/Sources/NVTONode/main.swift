@@ -1130,6 +1130,13 @@ struct MenuContent: View {
                 startsAtLogin = SMAppService.mainApp.status == .enabled
             }))
             .onAppear { startsAtLogin = SMAppService.mainApp.status == .enabled }
+        // macOS may hold a new login item until the owner allows it in
+        // System Settings: the app is registered but will not start, and
+        // the toggle above reads off. Say so, and open the page.
+        if SMAppService.mainApp.status == .requiresApproval {
+            Text("Start at login is waiting for your approval in System Settings > General > Login Items.").lineLimit(3)
+            Button("Open Login Items Settings…") { SMAppService.openSystemSettingsLoginItems() }
+        }
         if let warning = StartWithMac.loginWarning {
             Text(warning).lineLimit(3)
         }
@@ -1261,6 +1268,9 @@ enum StartWithMac {
         UserDefaults.standard.set(true, forKey: chosenKey)
         guard SMAppService.mainApp.status != .enabled else { return }
         do { try SMAppService.mainApp.register() } catch { NSLog("NVTO: could not start with the Mac: \(error)") }
+        if SMAppService.mainApp.status == .requiresApproval {
+            NSLog("NVTO: start at login waits for the owner's approval in System Settings > General > Login Items")
+        }
     }
 
     static func set(_ on: Bool) {

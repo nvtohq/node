@@ -63,6 +63,11 @@ func runProbe(ctx context.Context, id identity, priv ed25519.PrivateKey) (string
 
 // workerCall makes one request to the probe Worker and decodes its JSON reply.
 func workerCall(ctx context.Context, method, url, ticket, stamp string, body io.Reader, length int64, out any) error {
+	return workerCallOn(ctx, http.DefaultClient, method, url, ticket, stamp, body, length, out)
+}
+
+// workerCallOn is workerCall over the given client's connections.
+func workerCallOn(ctx context.Context, client *http.Client, method, url, ticket, stamp string, body io.Reader, length int64, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		return err
@@ -72,7 +77,7 @@ func workerCall(ctx context.Context, method, url, ticket, stamp string, body io.
 	if stamp != "" {
 		req.Header.Set("X-Probe-Stamp", stamp)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -94,7 +99,12 @@ func probeWorker(ctx context.Context, t probeTicket) (string, error) {
 	type begin struct {
 		Stamp string `json:"stamp"`
 		Bytes int64  `json:"bytes"`
+		// Set by a Worker that takes the payload in parts (probeparts.go).
+		Parts     int   `json:"parts"`
+		PartBytes int64 `json:"part_bytes"`
 	}
+	conns := newProbeConns(ctx, base)
+	defer conns.close()
 
 	// Uplink: the Worker stops the clock when the whole body has arrived.
 	uctx, cancel := context.WithTimeout(ctx, probeTimeout)
@@ -108,8 +118,13 @@ func probeWorker(ctx context.Context, t probeTicket) (string, error) {
 	var upRes struct {
 		Mbps float64 `json:"uplink_mbps"`
 	}
-	err := workerCall(uctx, "PUT", base+"/upload", t.Ticket, up.Stamp,
-		io.LimitReader(&repeatReader{block: block}, up.Bytes), up.Bytes, &upRes)
+	var err error
+	if up.Parts > 0 && up.PartBytes > 0 {
+		upRes.Mbps, err = conns.uplink(uctx, t.Ticket, up.Stamp, up.Parts, up.PartBytes, block)
+	} else {
+		err = workerCall(uctx, "PUT", base+"/upload", t.Ticket, up.Stamp,
+			io.LimitReader(&repeatReader{block: block}, up.Bytes), up.Bytes, &upRes)
+	}
 	if err != nil {
 		return "", fmt.Errorf("uplink probe: %w", err)
 	}
@@ -121,6 +136,13 @@ func probeWorker(ctx context.Context, t probeTicket) (string, error) {
 	var down begin
 	if err := workerCall(dctx, "GET", base+"/begin?dir=down", t.Ticket, "", nil, 0, &down); err != nil {
 		return "", fmt.Errorf("downlink probe: %w", err)
+	}
+	if down.Parts > 0 && down.PartBytes > 0 {
+		mbps, err := conns.downlink(dctx, t.Ticket, down.Stamp, down.Parts)
+		if err != nil {
+			return "", fmt.Errorf("downlink probe: %w", err)
+		}
+		return fmt.Sprintf("uplink %.1f Mbps, downlink %.1f Mbps", upRes.Mbps, mbps), nil
 	}
 	req, err := http.NewRequestWithContext(dctx, "GET", base+"/download", nil)
 	if err != nil {
